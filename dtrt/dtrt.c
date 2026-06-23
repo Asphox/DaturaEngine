@@ -1,0 +1,816 @@
+// dtrt.c - .dtrt terrain file format implementation. See dtrt.h.
+
+#include "dtrt.h"
+#include "dtr_terrain_renderer.h"   // full DTR_TerrainVoxel / DTR_TerrainVoxelColumn / DTR_TerrainMapVoxel definitions
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <assert.h>
+
+// A voxel is exactly 4 bytes (color RGBA8862 = 3 bytes + height = 1 byte). The
+// whole format relies on this: voxels are hashed / compared as raw uint32.
+typedef char dtrt_static_assert_voxel_size[(sizeof(DTR_TerrainVoxel) == 4) ? 1 : -1];
+
+// ---------------------------------------------------------------------------
+// Terrain builder
+// ---------------------------------------------------------------------------
+
+struct dtrt_terrain
+{
+    uint32_t            width;
+    uint32_t            height;
+    uint32_t            num_columns;        // width * height
+
+    DTR_TerrainVoxel**  col_voxels;         // [num_columns] owned voxel arrays (NULL if unset)
+    uint32_t*           col_nb;             // [num_columns] voxel count per column
+    int16_t*            col_height_offset;  // [num_columns] base elevation per column
+};
+
+static int dtrt_is_pow2(uint32_t v)
+{
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+// Morton z-order column index (same convention as get_voxel_column_at / the
+// terrain renderer). Defined here so the file does not depend on the BMI2
+// fast path that requires /arch:AVX2.
+static uint32_t dtrt_zorder(uint32_t x, uint32_t y)
+{
+    x &= 0x0000ffffu;
+    x = (x | (x << 8)) & 0x00FF00FFu;
+    x = (x | (x << 4)) & 0x0F0F0F0Fu;
+    x = (x | (x << 2)) & 0x33333333u;
+    x = (x | (x << 1)) & 0x55555555u;
+
+    y &= 0x0000ffffu;
+    y = (y | (y << 8)) & 0x00FF00FFu;
+    y = (y | (y << 4)) & 0x0F0F0F0Fu;
+    y = (y | (y << 2)) & 0x33333333u;
+    y = (y | (y << 1)) & 0x55555555u;
+
+    return (y << 1) | x;
+}
+
+dtrt_terrain* dtrt_new_terrain(uint32_t width, uint32_t height)
+{
+    if (!dtrt_is_pow2(width) || !dtrt_is_pow2(height) || width > 8192u || height > 8192u)
+        return NULL;
+
+    dtrt_terrain* t = (dtrt_terrain*)calloc(1, sizeof(dtrt_terrain));
+    if (!t)
+        return NULL;
+
+    t->width = width;
+    t->height = height;
+    t->num_columns = width * height;
+
+    t->col_voxels        = (DTR_TerrainVoxel**)calloc(t->num_columns, sizeof(DTR_TerrainVoxel*));
+    t->col_nb            = (uint32_t*)calloc(t->num_columns, sizeof(uint32_t));
+    t->col_height_offset = (int16_t*)calloc(t->num_columns, sizeof(int16_t));
+
+    if (!t->col_voxels || !t->col_nb || !t->col_height_offset)
+    {
+        dtrt_free_terrain(t);
+        return NULL;
+    }
+    return t;
+}
+
+void dtrt_free_terrain(dtrt_terrain* t)
+{
+    if (!t)
+        return;
+    if (t->col_voxels)
+    {
+        for (uint32_t i = 0; i < t->num_columns; i++)
+            free(t->col_voxels[i]);
+        free(t->col_voxels);
+    }
+    free(t->col_nb);
+    free(t->col_height_offset);
+    free(t);
+}
+
+dtrt_result dtrt_push_voxel_column(dtrt_terrain* t,
+                                   const DTR_TerrainVoxel* voxels,
+                                   uint32_t nb_voxels,
+                                   int16_t height_offset,
+                                   uint32_t x, uint32_t y)
+{
+    if (!t || !voxels || nb_voxels == 0u)
+        return DTRT_ERR_INVALID_ARG;
+    if (x >= t->width || y >= t->height)
+        return DTRT_ERR_INVALID_ARG;
+
+    const uint32_t idx = dtrt_zorder(x, y);
+
+    DTR_TerrainVoxel* copy = (DTR_TerrainVoxel*)malloc((size_t)nb_voxels * sizeof(DTR_TerrainVoxel));
+    if (!copy)
+        return DTRT_ERR_OOM;
+    memcpy(copy, voxels, (size_t)nb_voxels * sizeof(DTR_TerrainVoxel));
+
+    free(t->col_voxels[idx]);               // replace any previous column at (x, y)
+    t->col_voxels[idx] = copy;
+    t->col_nb[idx] = nb_voxels;
+    t->col_height_offset[idx] = height_offset;
+    return DTRT_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Growable byte buffer
+// ---------------------------------------------------------------------------
+
+typedef struct
+{
+    uint8_t*    data;
+    size_t      size;
+    size_t      cap;
+    int         oom;
+} dtrt_buf;
+
+static void buf_init(dtrt_buf* b) { b->data = NULL; b->size = 0; b->cap = 0; b->oom = 0; }
+static void buf_free(dtrt_buf* b) { free(b->data); buf_init(b); }
+
+static void buf_reserve(dtrt_buf* b, size_t extra)
+{
+    if (b->oom)
+        return;
+    if (b->size + extra <= b->cap)
+        return;
+    size_t cap = b->cap ? b->cap : 1024;
+    while (cap < b->size + extra)
+        cap *= 2;
+    uint8_t* p = (uint8_t*)realloc(b->data, cap);
+    if (!p) { b->oom = 1; return; }
+    b->data = p;
+    b->cap = cap;
+}
+
+static void buf_append(dtrt_buf* b, const void* src, size_t n)
+{
+    buf_reserve(b, n);
+    if (b->oom)
+        return;
+    memcpy(b->data + b->size, src, n);
+    b->size += n;
+}
+
+static void buf_u8(dtrt_buf* b, uint8_t v)  { buf_append(b, &v, 1); }
+static void buf_u16(dtrt_buf* b, uint16_t v){ uint8_t t[2] = { (uint8_t)v, (uint8_t)(v >> 8) }; buf_append(b, t, 2); }
+static void buf_u32(dtrt_buf* b, uint32_t v){ uint8_t t[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) }; buf_append(b, t, 4); }
+
+// ---------------------------------------------------------------------------
+// Built-in LZ codec (LZSS: 8 flag bits per group, 2-byte offset + LZ4-style
+// length extension per match). Simple, fast, and effective on the highly
+// repetitive SoA/delta payload produced below.
+// ---------------------------------------------------------------------------
+
+#define DTRT_MIN_MATCH   4u
+#define DTRT_MAX_OFFSET  65535u
+#define DTRT_HASH_BITS   17
+#define DTRT_HASH_SIZE   (1u << DTRT_HASH_BITS)
+
+static uint32_t lz_load32(const uint8_t* p)
+{
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static uint32_t lz_hash4(uint32_t x)
+{
+    return (x * 2654435761u) >> (32 - DTRT_HASH_BITS);
+}
+
+// Compresses src into a newly allocated buffer. Returns the buffer (caller
+// frees) and writes its length to *out_len, or NULL on allocation failure.
+static uint8_t* lz_compress(const uint8_t* src, size_t srclen, size_t* out_len)
+{
+    dtrt_buf out;
+    buf_init(&out);
+
+    int32_t* head = (int32_t*)malloc(DTRT_HASH_SIZE * sizeof(int32_t));
+    if (!head)
+        return NULL;
+    for (uint32_t i = 0; i < DTRT_HASH_SIZE; i++)
+        head[i] = -1;
+
+    size_t i = 0;
+    while (i < srclen)
+    {
+        size_t ctrl_idx = out.size;     // reserve room for the flag byte
+        buf_u8(&out, 0);
+        uint8_t ctrl = 0;
+
+        for (int bit = 0; bit < 8 && i < srclen; bit++)
+        {
+            int matched = 0;
+
+            if (i + DTRT_MIN_MATCH <= srclen)
+            {
+                uint32_t cur = lz_load32(src + i);
+                uint32_t h = lz_hash4(cur);
+                int32_t cand = head[h];
+                head[h] = (int32_t)i;
+
+                if (cand >= 0 && (i - (size_t)cand) <= DTRT_MAX_OFFSET &&
+                    lz_load32(src + cand) == cur)
+                {
+                    size_t len = 4;
+                    while (i + len < srclen && src[(size_t)cand + len] == src[i + len])
+                        len++;
+
+                    uint32_t offset = (uint32_t)(i - (size_t)cand);
+                    buf_u8(&out, (uint8_t)(offset & 0xFF));
+                    buf_u8(&out, (uint8_t)(offset >> 8));
+
+                    size_t l = len - DTRT_MIN_MATCH;
+                    while (l >= 255) { buf_u8(&out, 255); l -= 255; }
+                    buf_u8(&out, (uint8_t)l);
+
+                    // index the bytes covered by the match for future matches
+                    for (size_t k = 1; k < len && i + k + DTRT_MIN_MATCH <= srclen; k++)
+                        head[lz_hash4(lz_load32(src + i + k))] = (int32_t)(i + k);
+
+                    i += len;
+                    matched = 1;
+                }
+            }
+
+            if (!matched)
+            {
+                ctrl |= (uint8_t)(1u << bit);   // literal flag
+                buf_u8(&out, src[i]);
+                i++;
+            }
+        }
+
+        out.data[ctrl_idx] = ctrl;
+    }
+
+    free(head);
+
+    if (out.oom)
+    {
+        buf_free(&out);
+        return NULL;
+    }
+    *out_len = out.size;
+    return out.data;        // ownership transferred to caller
+}
+
+// Decompresses exactly outlen bytes into dst. Returns 0 on success, -1 if the
+// stream is malformed / truncated.
+static int lz_decompress(const uint8_t* src, size_t srclen, uint8_t* dst, size_t outlen)
+{
+    size_t ip = 0;
+    size_t op = 0;
+
+    while (op < outlen)
+    {
+        if (ip >= srclen)
+            return -1;
+        uint8_t ctrl = src[ip++];
+
+        for (int bit = 0; bit < 8 && op < outlen; bit++)
+        {
+            if (ctrl & (1u << bit))
+            {
+                if (ip >= srclen)
+                    return -1;
+                dst[op++] = src[ip++];
+            }
+            else
+            {
+                if (ip + 2 > srclen)
+                    return -1;
+                uint32_t offset = (uint32_t)src[ip] | ((uint32_t)src[ip + 1] << 8);
+                ip += 2;
+
+                size_t len = DTRT_MIN_MATCH;
+                for (;;)
+                {
+                    if (ip >= srclen)
+                        return -1;
+                    uint8_t e = src[ip++];
+                    len += e;
+                    if (e != 255)
+                        break;
+                }
+
+                if (offset == 0 || offset > op || op + len > outlen)
+                    return -1;
+
+                size_t from = op - offset;
+                for (size_t k = 0; k < len; k++)        // byte copy: overlap-safe (RLE)
+                    dst[op + k] = dst[from + k];
+                op += len;
+            }
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Column merging
+//
+// Goal: build a minimal shared voxel pool such that every column's voxel
+// sequence appears as a contiguous run in it. Strategy:
+//   - exact dedup: identical sequences map to the same pool offset (this also
+//     covers same-shape columns sitting at different height_offset, since the
+//     offset is stored separately per column);
+//   - sub-portion reuse: a sequence that is already a contiguous substring of
+//     the pool reuses that slice instead of being appended.
+// Distinct sequences are processed longest-first so shorter ones can be found
+// inside the larger ones.
+// ---------------------------------------------------------------------------
+
+typedef struct
+{
+    const DTR_TerrainVoxel* voxels;
+    uint32_t                nb;
+    uint32_t                offset;     // resolved pool offset (filled while building)
+} dtrt_distinct;
+
+// FNV-1a over the raw voxel bytes.
+static uint32_t seq_hash(const DTR_TerrainVoxel* v, uint32_t nb)
+{
+    const uint8_t* p = (const uint8_t*)v;
+    size_t n = (size_t)nb * 4u;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++)
+    {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int seq_equal(const dtrt_distinct* a, const DTR_TerrainVoxel* v, uint32_t nb)
+{
+    return a->nb == nb && memcmp(a->voxels, v, (size_t)nb * 4u) == 0;
+}
+
+// Open-addressing dedup table: slot -> distinct index (-1 empty).
+typedef struct
+{
+    int32_t*        slots;
+    uint32_t        mask;
+    dtrt_distinct*  distinct;       // array
+    uint32_t        distinct_count;
+} dtrt_dedup;
+
+static int dedup_init(dtrt_dedup* d, uint32_t expected)
+{
+    uint32_t cap = 16;
+    while (cap < expected * 2u)
+        cap *= 2;
+    d->slots = (int32_t*)malloc(cap * sizeof(int32_t));
+    d->distinct = (dtrt_distinct*)malloc((expected ? expected : 1u) * sizeof(dtrt_distinct));
+    if (!d->slots || !d->distinct)
+    {
+        free(d->slots); free(d->distinct);
+        d->slots = NULL; d->distinct = NULL;
+        return -1;
+    }
+    for (uint32_t i = 0; i < cap; i++)
+        d->slots[i] = -1;
+    d->mask = cap - 1u;
+    d->distinct_count = 0;
+    return 0;
+}
+
+static void dedup_free(dtrt_dedup* d)
+{
+    free(d->slots);
+    free(d->distinct);
+    d->slots = NULL;
+    d->distinct = NULL;
+}
+
+// Returns the distinct index for the given sequence, inserting it if new.
+static uint32_t dedup_intern(dtrt_dedup* d, const DTR_TerrainVoxel* v, uint32_t nb)
+{
+    uint32_t h = seq_hash(v, nb);
+    uint32_t s = h & d->mask;
+    while (d->slots[s] != -1)
+    {
+        uint32_t id = (uint32_t)d->slots[s];
+        if (seq_equal(&d->distinct[id], v, nb))
+            return id;
+        s = (s + 1u) & d->mask;
+    }
+    uint32_t id = d->distinct_count++;
+    d->distinct[id].voxels = v;
+    d->distinct[id].nb = nb;
+    d->distinct[id].offset = 0;
+    d->slots[s] = (int32_t)id;
+    return id;
+}
+
+// qsort comparator: longest sequence first.
+static int distinct_cmp_len_desc(const void* pa, const void* pb)
+{
+    uint32_t a = (*(dtrt_distinct* const*)pa)->nb;
+    uint32_t b = (*(dtrt_distinct* const*)pb)->nb;
+    return (a < b) - (a > b);
+}
+
+// Substring index over the growing pool: maps the first voxel of a sequence to
+// candidate start positions. head[hash] -> position; next[pos] -> prev position.
+typedef struct
+{
+    int32_t*    head;
+    uint32_t    head_mask;
+    int32_t*    next;       // grows with the pool
+    uint32_t    next_cap;
+} dtrt_subindex;
+
+static int subindex_init(dtrt_subindex* s, uint32_t pool_cap_hint)
+{
+    uint32_t hb = 1u << 20;     // 1M buckets
+    s->head = (int32_t*)malloc(hb * sizeof(int32_t));
+    if (!s->head)
+        return -1;
+    for (uint32_t i = 0; i < hb; i++)
+        s->head[i] = -1;
+    s->head_mask = hb - 1u;
+
+    s->next_cap = pool_cap_hint ? pool_cap_hint : 1024u;
+    s->next = (int32_t*)malloc(s->next_cap * sizeof(int32_t));
+    if (!s->next)
+    {
+        free(s->head);
+        s->head = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static void subindex_free(dtrt_subindex* s)
+{
+    free(s->head);
+    free(s->next);
+    s->head = NULL;
+    s->next = NULL;
+}
+
+static int subindex_grow_next(dtrt_subindex* s, uint32_t needed)
+{
+    if (needed <= s->next_cap)
+        return 0;
+    uint32_t cap = s->next_cap;
+    while (cap < needed)
+        cap *= 2;
+    int32_t* p = (int32_t*)realloc(s->next, cap * sizeof(int32_t));
+    if (!p)
+        return -1;
+    s->next = p;
+    s->next_cap = cap;
+    return 0;
+}
+
+// Builds the merged pool and resolves each distinct sequence's offset.
+// Returns 0 on success, -1 on OOM. On success *out_pool / *out_count own the
+// merged voxel pool (caller frees *out_pool).
+static int build_pool(dtrt_dedup* d,
+                      DTR_TerrainVoxel** out_pool, uint32_t* out_count)
+{
+    // Order distinct sequences longest-first.
+    dtrt_distinct** order = (dtrt_distinct**)malloc((d->distinct_count ? d->distinct_count : 1u) * sizeof(dtrt_distinct*));
+    if (!order)
+        return -1;
+    for (uint32_t i = 0; i < d->distinct_count; i++)
+        order[i] = &d->distinct[i];
+    qsort(order, d->distinct_count, sizeof(dtrt_distinct*), distinct_cmp_len_desc);
+
+    dtrt_subindex idx;
+    if (subindex_init(&idx, 1u << 16) != 0)
+    {
+        free(order);
+        return -1;
+    }
+
+    dtrt_buf pool;      // raw voxel bytes
+    buf_init(&pool);
+
+    const uint32_t MAX_CANDIDATES = 64;     // cap substring probing for speed
+
+    for (uint32_t oi = 0; oi < d->distinct_count; oi++)
+    {
+        dtrt_distinct* seq = order[oi];
+        uint32_t nb = seq->nb;
+        uint32_t pool_voxels = (uint32_t)(pool.size / 4u);
+
+        const uint32_t* seq_keys = (const uint32_t*)seq->voxels;
+        const uint32_t* pool_keys = (const uint32_t*)pool.data;
+
+        int found = -1;
+        if (nb <= pool_voxels)
+        {
+            uint32_t h = lz_hash4(seq_keys[0]) & idx.head_mask;
+            int32_t pos = idx.head[h];
+            uint32_t tries = 0;
+            while (pos >= 0 && tries < MAX_CANDIDATES)
+            {
+                uint32_t p = (uint32_t)pos;
+                if (p + nb <= pool_voxels &&
+                    memcmp(pool_keys + p, seq_keys, (size_t)nb * 4u) == 0)
+                {
+                    found = (int)p;
+                    break;
+                }
+                pos = idx.next[p];
+                tries++;
+            }
+        }
+
+        if (found >= 0)
+        {
+            seq->offset = (uint32_t)found;
+            continue;
+        }
+
+        // Append the sequence to the pool and index its voxel positions.
+        seq->offset = pool_voxels;
+        buf_append(&pool, seq->voxels, (size_t)nb * 4u);
+        if (pool.oom) { buf_free(&pool); subindex_free(&idx); free(order); return -1; }
+
+        uint32_t new_count = pool_voxels + nb;
+        if (subindex_grow_next(&idx, new_count) != 0)
+        {
+            buf_free(&pool); subindex_free(&idx); free(order);
+            return -1;
+        }
+        const uint32_t* keys = (const uint32_t*)pool.data;
+        for (uint32_t p = pool_voxels; p < new_count; p++)
+        {
+            uint32_t h = lz_hash4(keys[p]) & idx.head_mask;
+            idx.next[p] = idx.head[h];
+            idx.head[h] = (int32_t)p;
+        }
+    }
+
+    subindex_free(&idx);
+    free(order);
+
+    *out_pool = (DTR_TerrainVoxel*)pool.data;       // ownership transferred
+    *out_count = (uint32_t)(pool.size / 4u);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Save
+// ---------------------------------------------------------------------------
+
+dtrt_result dtrt_save(const dtrt_terrain* t, const char* path)
+{
+    if (!t || !path)
+        return DTRT_ERR_INVALID_ARG;
+
+    dtrt_result result = DTRT_OK;
+
+    // 1. Intern distinct column sequences (exact dedup).
+    dtrt_dedup dedup;
+    if (dedup_init(&dedup, t->num_columns) != 0)
+        return DTRT_ERR_OOM;
+
+    uint32_t* col_distinct = (uint32_t*)malloc((size_t)t->num_columns * sizeof(uint32_t));
+    if (!col_distinct)
+    {
+        dedup_free(&dedup);
+        return DTRT_ERR_OOM;
+    }
+    const uint32_t NO_SEQ = 0xFFFFFFFFu;
+    for (uint32_t c = 0; c < t->num_columns; c++)
+    {
+        if (t->col_nb[c] == 0u || t->col_voxels[c] == NULL)
+            col_distinct[c] = NO_SEQ;
+        else
+            col_distinct[c] = dedup_intern(&dedup, t->col_voxels[c], t->col_nb[c]);
+    }
+
+    // 2. Merge into a shared pool (exact + sub-portion reuse).
+    DTR_TerrainVoxel* pool = NULL;
+    uint32_t pool_count = 0;
+    if (build_pool(&dedup, &pool, &pool_count) != 0)
+    {
+        free(col_distinct);
+        dedup_free(&dedup);
+        return DTRT_ERR_OOM;
+    }
+
+    // 3. Build the SoA payload (delta-coded where it helps).
+    dtrt_buf payload;
+    buf_init(&payload);
+    buf_u32(&payload, t->width);
+    buf_u32(&payload, t->height);
+    buf_u32(&payload, t->num_columns);
+    buf_u32(&payload, pool_count);
+
+    // index_start_voxel: delta-coded (mostly sequential -> tiny repeated deltas)
+    uint32_t prev_off = 0;
+    for (uint32_t c = 0; c < t->num_columns; c++)
+    {
+        uint32_t id = col_distinct[c];
+        uint32_t off = (id == NO_SEQ) ? 0u : dedup.distinct[id].offset;
+        buf_u32(&payload, off - prev_off);
+        prev_off = off;
+    }
+    // nb_voxels: raw (small, often constant -> compresses to runs)
+    for (uint32_t c = 0; c < t->num_columns; c++)
+        buf_u16(&payload, (uint16_t)t->col_nb[c]);
+    // height_offset: raw i16
+    for (uint32_t c = 0; c < t->num_columns; c++)
+        buf_u16(&payload, (uint16_t)t->col_height_offset[c]);
+    // voxel pool
+    buf_append(&payload, pool, (size_t)pool_count * 4u);
+
+    free(pool);
+    free(col_distinct);
+    dedup_free(&dedup);
+
+    if (payload.oom)
+    {
+        buf_free(&payload);
+        return DTRT_ERR_OOM;
+    }
+
+    // 4. Compress the payload.
+    size_t comp_len = 0;
+    uint8_t* comp = lz_compress(payload.data, payload.size, &comp_len);
+    size_t uncompressed_size = payload.size;
+    buf_free(&payload);
+    if (!comp)
+        return DTRT_ERR_OOM;
+
+    // 5. Write the file.
+    FILE* f = fopen(path, "wb");
+    if (!f)
+    {
+        free(comp);
+        return DTRT_ERR_IO;
+    }
+
+    dtrt_buf header;
+    buf_init(&header);
+    const uint8_t magic[4] = { 'D', 'T', 'R', 'T' };
+    buf_append(&header, magic, 4);
+    buf_u32(&header, DTRT_VERSION);
+    buf_u32(&header, (uint32_t)uncompressed_size);
+    buf_u32(&header, (uint32_t)comp_len);
+
+    if (header.oom ||
+        fwrite(header.data, 1, header.size, f) != header.size ||
+        fwrite(comp, 1, comp_len, f) != comp_len)
+    {
+        result = header.oom ? DTRT_ERR_OOM : DTRT_ERR_IO;
+    }
+
+    buf_free(&header);
+    free(comp);
+    fclose(f);
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Load
+// ---------------------------------------------------------------------------
+
+static uint32_t rd_u32(const uint8_t* p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t rd_u16(const uint8_t* p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+dtrt_result dtrt_load(const char* path, DTR_TerrainMapVoxel* out_map)
+{
+    if (!path || !out_map)
+        return DTRT_ERR_INVALID_ARG;
+
+    FILE* f = fopen(path, "rb");
+    if (!f)
+        return DTRT_ERR_IO;
+
+    uint8_t file_header[16];
+    if (fread(file_header, 1, 16, f) != 16)
+    {
+        fclose(f);
+        return DTRT_ERR_CORRUPT;
+    }
+    if (memcmp(file_header, "DTRT", 4) != 0)
+    {
+        fclose(f);
+        return DTRT_ERR_BAD_MAGIC;
+    }
+    uint32_t version = rd_u32(file_header + 4);
+    if (version != DTRT_VERSION)
+    {
+        fclose(f);
+        return DTRT_ERR_BAD_VERSION;
+    }
+    uint32_t uncompressed_size = rd_u32(file_header + 8);
+    uint32_t compressed_size   = rd_u32(file_header + 12);
+
+    uint8_t* comp = (uint8_t*)malloc(compressed_size ? compressed_size : 1u);
+    uint8_t* payload = (uint8_t*)malloc(uncompressed_size ? uncompressed_size : 1u);
+    if (!comp || !payload)
+    {
+        free(comp); free(payload); fclose(f);
+        return DTRT_ERR_OOM;
+    }
+    if (fread(comp, 1, compressed_size, f) != compressed_size)
+    {
+        free(comp); free(payload); fclose(f);
+        return DTRT_ERR_CORRUPT;
+    }
+    fclose(f);
+
+    if (lz_decompress(comp, compressed_size, payload, uncompressed_size) != 0)
+    {
+        free(comp); free(payload);
+        return DTRT_ERR_CORRUPT;
+    }
+    free(comp);
+
+    // Parse the SoA payload.
+    if (uncompressed_size < 16u)
+    {
+        free(payload);
+        return DTRT_ERR_CORRUPT;
+    }
+    const uint8_t* p = payload;
+    uint32_t width       = rd_u32(p +  0);
+    uint32_t height      = rd_u32(p +  4);
+    uint32_t num_columns = rd_u32(p +  8);
+    uint32_t pool_count  = rd_u32(p + 12);
+
+    // Validate sizes against the payload length to avoid out-of-bounds reads.
+    uint64_t need = 16ull
+        + (uint64_t)num_columns * 4ull       // index_start deltas
+        + (uint64_t)num_columns * 2ull       // nb_voxels
+        + (uint64_t)num_columns * 2ull       // height_offset
+        + (uint64_t)pool_count  * 4ull;      // pool
+    if (!dtrt_is_pow2(width) || !dtrt_is_pow2(height) ||
+        (uint64_t)width * height != num_columns ||
+        need != (uint64_t)uncompressed_size)
+    {
+        free(payload);
+        return DTRT_ERR_CORRUPT;
+    }
+
+    DTR_TerrainVoxelColumn* columns =
+        (DTR_TerrainVoxelColumn*)malloc((size_t)num_columns * sizeof(DTR_TerrainVoxelColumn));
+    DTR_TerrainVoxel* pool =
+        (DTR_TerrainVoxel*)malloc((size_t)(pool_count ? pool_count : 1u) * sizeof(DTR_TerrainVoxel));
+    if (!columns || !pool)
+    {
+        free(columns); free(pool); free(payload);
+        return DTRT_ERR_OOM;
+    }
+
+    const uint8_t* p_off = payload + 16;
+    const uint8_t* p_nb  = p_off + (size_t)num_columns * 4u;
+    const uint8_t* p_ho  = p_nb  + (size_t)num_columns * 2u;
+    const uint8_t* p_pool = p_ho + (size_t)num_columns * 2u;
+
+    uint32_t off = 0;
+    for (uint32_t c = 0; c < num_columns; c++)
+    {
+        off += rd_u32(p_off + (size_t)c * 4u);          // un-delta
+        uint16_t nb = rd_u16(p_nb + (size_t)c * 2u);
+        int16_t  ho = (int16_t)rd_u16(p_ho + (size_t)c * 2u);
+
+        if ((uint64_t)off + nb > pool_count)            // slice must be in range
+        {
+            free(columns); free(pool); free(payload);
+            return DTRT_ERR_CORRUPT;
+        }
+        columns[c].index_start_voxel = off;
+        columns[c].nb_voxels = nb;
+        columns[c].height_offset = ho;
+    }
+
+    memcpy(pool, p_pool, (size_t)pool_count * 4u);
+    free(payload);
+
+    out_map->width = (DTR_ETerrainMapDimension)width;
+    out_map->height = (DTR_ETerrainMapDimension)height;
+    out_map->columns = columns;
+    out_map->voxel_pool = pool;
+    return DTRT_OK;
+}
+
+void dtrt_free_loaded_map(DTR_TerrainMapVoxel* map)
+{
+    if (!map)
+        return;
+    free(map->columns);
+    free(map->voxel_pool);
+    map->columns = NULL;
+    map->voxel_pool = NULL;
+}

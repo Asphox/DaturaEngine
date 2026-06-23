@@ -1,0 +1,23 @@
+# === IDE / generated / profiler (never commit) ===
+.vs/
+x64/
+*VTune*/
+
+# === MSVC build artifacts ===
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.idb
+*.exp
+*.lib
+
+# === run / scratch ===
+debug.log
+_*.txt
+
+# === user-specific project settings ===
+Voxtrot-VS.vcxproj.user
+
+# === keep the vendored SFML (import libs, pdbs, dlls) despite the patterns above ===
+!SFML/**
