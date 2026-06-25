@@ -74,8 +74,27 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
     const float camera_y_angle_cos = cosf(camera->y_angle);
     const float camera_y_angle_sin = sinf(camera->y_angle);
     const uint16_t zbuffer_16_unorm = (uint16_t)((float)UINT16_MAX / camera->render_distance);
-    const float renderer_prefetech_column_data_distance_float = (float)DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE;
 	DTR_DrawCommand* restrict draw_commands = draw_command_buffer + task_context_param->draw_commands_offset;
+
+    // Terrain mipmap LOD: precompute the distance at which each level kicks in.
+    // We switch from level L to L+1 once a level-L texel (world width 2^L) projects
+    // narrower than one screen column (world width ~ d * camera_angle_step):
+    //   mip_switch_distance[L] = 2^(L-1) / (camera_angle_step * aggressiveness).
+    // aggressiveness <= 0 disables mipmaps (always level 0); > 1 switches sooner.
+    float mip_switch_distance[DTR_TERRAIN_MAP_MAX_MIP_LEVELS];
+    uint8_t mip_max_level = 0;
+    {
+        const float agg = camera->mipmap_aggressiveness;
+        const uint8_t mip_level_count = terrain_map->mip_level_count;
+        if (agg > 0.0f && mip_level_count > 1)
+        {
+            mip_max_level = (uint8_t)(mip_level_count - 1);
+            const float inv = 1.0f / (camera_angle_step * agg);
+            mip_switch_distance[0] = 0.0f;
+            for (uint8_t L = 1; L <= mip_max_level; L++)
+                mip_switch_distance[L] = (float)(1u << (L - 1)) * inv;
+        }
+    }
 
     // x angle can't be represented as a real rotation because we render terrain in columns
     // so we calculate a Y-screen offset to apply on each column based on the x-angle
@@ -152,7 +171,6 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
         const float rvrse_diff_camera_y_angle_and_ray_angle_cos = 1.0f / (camera_y_angle_cos * current_ray_cos + camera_y_angle_sin * current_ray_sin);
         // F in : D = R(1+C(f-1)) => D = R*F   F = 1+C(f-1)
         const float radial_norm_compensation_factor = 1.0f + (1.0f - camera->fisheye_factor) * (rvrse_diff_camera_y_angle_and_ray_angle_cos - 1.0f);
-        float step = 1.0f;
         // Setup initial prefetches before the main loop starts (PREFETCH_DISTANCE steps ahead)
         static_assert(DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE != 0 && (DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE & (DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE - 1)) == 0, "PREFETCH_DISTANCE must be a power of two");
 
@@ -163,14 +181,25 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
         uint32_t prefetched_ray_y_i[DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE] = { 0 };
         DTR_TerrainVoxelColumn* prefetched_voxel_column[DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE] = { 0 };
 
+        // The prefetch frontier marches with a level-dependent step (2^level): coarser
+        // mip levels far from the camera advance faster (the performance win). The
+        // frontier level is bumped monotonically as the distance crosses each threshold.
+        float prefetch_frontier_distance = ray_range_min_distance;
+        int prefetch_frontier_level = 0;
         for (int i = 0; i < DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE; ++i)
         {
-            prefetched_distance[i] = ray_range_min_distance + i * step;
-            prefetched_compensed_distance[i] = prefetched_distance[i] * radial_norm_compensation_factor;
-            prefetched_ray_x_i[i] = (uint32_t)(camera->x + prefetched_compensed_distance[i] * current_ray_cos);
-            prefetched_ray_y_i[i] = (uint32_t)(camera->z + prefetched_compensed_distance[i] * current_ray_sin);
-            prefetched_voxel_column[i] = terrain_map->columns + xy_to_zorder_index(dtr_fast_pmod2p(prefetched_ray_x_i[i], heightmap_width_i), dtr_fast_pmod2p(prefetched_ray_y_i[i], heightmap_height_i));
+            while (prefetch_frontier_level < mip_max_level && prefetch_frontier_distance >= mip_switch_distance[prefetch_frontier_level + 1])
+                ++prefetch_frontier_level;
+            const int lvl = prefetch_frontier_level;
+            prefetched_distance[i] = prefetch_frontier_distance;
+            prefetched_compensed_distance[i] = prefetch_frontier_distance * radial_norm_compensation_factor;
+            const uint32_t rx = (uint32_t)(camera->x + prefetched_compensed_distance[i] * current_ray_cos);
+            const uint32_t ry = (uint32_t)(camera->z + prefetched_compensed_distance[i] * current_ray_sin);
+            prefetched_ray_x_i[i] = rx;
+            prefetched_ray_y_i[i] = ry;
+            prefetched_voxel_column[i] = terrain_map->mip_columns[lvl] + xy_to_zorder_index(dtr_fast_pmod2p(rx >> lvl, heightmap_width_i >> lvl), dtr_fast_pmod2p(ry >> lvl, heightmap_height_i >> lvl));
             _mm_prefetch((const char*)(prefetched_voxel_column[i]), _MM_HINT_T0);
+            prefetch_frontier_distance += (float)(1u << lvl);
         }
 
         uint32_t* restrict zbuffer32 = ((uint32_t*)zbuffer) + ray_start_offset_in_zbuffer_n2;
@@ -178,7 +207,6 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
         float current_distance = ray_range_min_distance;
         uint16_t u_current_distance = 0;
         int step_index = 0;
-        float step_index_float = 0.f;
 
         while (current_distance < ray_range_max_distance)
         {
@@ -197,14 +225,18 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
             const float height_offset = screen_height_offseted - scale_factor_height_times_camera_y * rdistance;
 
             // We no longer need the current_prefetched_info to represents the current info, so we can start calculating the DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE-th ahead
-            prefetched_distance[current_info_index] = ray_range_min_distance + (step_index_float + renderer_prefetech_column_data_distance_float) * step;
-            prefetched_compensed_distance[current_info_index] = prefetched_distance[current_info_index] * radial_norm_compensation_factor;
-            const float ray_x = camera->x + prefetched_compensed_distance[current_info_index] * current_ray_cos;
-            prefetched_ray_x_i[current_info_index] = (uint32_t)ray_x;
-            const float ray_y = camera->z + prefetched_compensed_distance[current_info_index] * current_ray_sin;
-            prefetched_ray_y_i[current_info_index] = (uint32_t)ray_y;
-            prefetched_voxel_column[current_info_index] = terrain_map->columns + xy_to_zorder_index(dtr_fast_pmod2p(prefetched_ray_x_i[current_info_index], heightmap_width_i), dtr_fast_pmod2p(prefetched_ray_y_i[current_info_index], heightmap_height_i));
+            while (prefetch_frontier_level < mip_max_level && prefetch_frontier_distance >= mip_switch_distance[prefetch_frontier_level + 1])
+                ++prefetch_frontier_level;
+            const int refill_lvl = prefetch_frontier_level;
+            prefetched_distance[current_info_index] = prefetch_frontier_distance;
+            prefetched_compensed_distance[current_info_index] = prefetch_frontier_distance * radial_norm_compensation_factor;
+            const uint32_t ray_x_i = (uint32_t)(camera->x + prefetched_compensed_distance[current_info_index] * current_ray_cos);
+            const uint32_t ray_y_i = (uint32_t)(camera->z + prefetched_compensed_distance[current_info_index] * current_ray_sin);
+            prefetched_ray_x_i[current_info_index] = ray_x_i;
+            prefetched_ray_y_i[current_info_index] = ray_y_i;
+            prefetched_voxel_column[current_info_index] = terrain_map->mip_columns[refill_lvl] + xy_to_zorder_index(dtr_fast_pmod2p(ray_x_i >> refill_lvl, heightmap_width_i >> refill_lvl), dtr_fast_pmod2p(ray_y_i >> refill_lvl, heightmap_height_i >> refill_lvl));
             _mm_prefetch((const char*)(prefetched_voxel_column[current_info_index]), _MM_HINT_T0);
+            prefetch_frontier_distance += (float)(1u << refill_lvl);
 
             const DTR_TerrainVoxel* restrict p_column_voxel_start = terrain_map->voxel_pool + current_voxel_column.index_start_voxel;
 
@@ -353,7 +385,6 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
             if (nb_undrawn_sections == 0)
                 break;
             ++step_index;
-            step_index_float += 1.0f;
         }
 
         // appends transparent voxels

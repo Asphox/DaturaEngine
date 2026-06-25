@@ -345,8 +345,15 @@ static int generate_map_dtrt(const char* out_path)
         return -1;
     }
 
-    const uint32_t W = ground_heightmap.getSize().x;
-    const uint32_t H = ground_heightmap.getSize().y;
+    // On tuile les images source (1024x1024) TILE fois sur chaque axe pour obtenir une
+    // map beaucoup plus grande (8192x8192 par defaut) : plus de terrain avant d'atteindre
+    // le bord (le "trou" noir au loin n'etait que le bord de la map). Reduire TILE a 4/2
+    // si la generation est trop lourde en RAM/temps.
+    const uint32_t TILE  = 8;
+    const uint32_t src_w = ground_heightmap.getSize().x;
+    const uint32_t src_h = ground_heightmap.getSize().y;
+    const uint32_t W = src_w * TILE;
+    const uint32_t H = src_h * TILE;
 
     dtrt_terrain* terrain = dtrt_new_terrain(W, H);
     if (!terrain)
@@ -361,22 +368,24 @@ static int generate_map_dtrt(const char* out_path)
 
     for (uint32_t i = 0; i < W; i++)
     {
+        const uint32_t ii = i % src_w;  // coordonnee dans la tuile source
         for (uint32_t j = 0; j < H; j++)
         {
+            const uint32_t jj = j % src_h;
             DTR_TerrainVoxel vox;
-            vox.height = ground_heightmap.getPixel(sf::Vector2u{ i % H, j }).r + 1;
-            if (i == 700 && (j == 512 - 16 || j == 512 + 16))
+            vox.height = ground_heightmap.getPixel(sf::Vector2u{ ii, jj }).r + 1;
+            if (ii == 700 && (jj == 512 - 16 || jj == 512 + 16))
             {
                 vox.color = dtr_color_rgba8888_to_rgba8862(red);
                 vox.height = 120;
             }
-            else if (i == 700)
+            else if (ii == 700)
                 vox.color = dtr_color_rgba8888_to_rgba8862(red);
-            else if (j == 512 - 16 || j == 512 + 16)
+            else if (jj == 512 - 16 || jj == 512 + 16)
                 vox.color = dtr_color_rgba8888_to_rgba8862(blue);
             else
                 vox.color = dtr_color_rgba8888_to_rgba8862(
-                    reinterpret_cast<DTR_ColorRGBA8888&>(ground_texture.getPixel(sf::Vector2u{ i % H, j })));
+                    reinterpret_cast<DTR_ColorRGBA8888&>(ground_texture.getPixel(sf::Vector2u{ ii, jj })));
 
             // Une colonne = [Sol, Air, Sol, Sol, Air, Sol] : la heightmap est empilée
             // deux fois, l'air (blanc, alpha=0) est ignoré par le renderer.
@@ -459,8 +468,8 @@ int main(int argc, char** argv)
 	DTR_Engine* engine = dtr_create_engine();
 	DTR_GraphicalContext* graphical_context = dtr_engine_get_graphical_context(engine);
 	DTR_Camera* camera = dtr_graphical_context_get_camera(graphical_context);
-	const int render_width = 1920/8;
-	const int render_height = 1080/8;
+	const int render_width = 1920;
+	const int render_height = 1080;
 	dtr_graphical_context_set_render_resolution(graphical_context, render_width, render_height);
     // Le buffer de draw commands n'est PAS redimensionné quand on change de résolution à
     // chaud (touches 1-4). Il faut donc le dimensionner pour la résolution MAXIMALE
@@ -470,15 +479,15 @@ int main(int argc, char** argv)
     const int max_render_height = 1080;
     const int max_draw_commands_per_ray = max_render_height;
     dtr_graphical_context_set_max_nb_draw_commands(graphical_context, (max_draw_commands_per_ray + 16) * max_render_width);
-    camera->x = 1024/2;
-    camera->z = 1024/2;
-    camera->y = 0;
+    camera->x = 8192/2;     // centre de la map 8192x8192 (max de terrain visible avant le bord)
+    camera->z = 8192/2;
+    camera->y = 800;        // TEMP TEST: haut au-dessus du sol
     camera->x_angle = 0.f;
-    camera->z_angle = 0.f;
+    camera->z_angle = -0.7f; // TEMP TEST: regard plongeant
     camera->y_angle = 0.f;
-    camera->render_distance = 2000;
+    camera->render_distance = 8000;
     camera->fov = 3.1415f / 2.5f;
-    camera->lod_offset = 0.0f;
+    camera->mipmap_aggressiveness = 0.0f;   // TEMP TEST (defaut 1.0) // 0 = off, 1 = neutre, >1 = plus tot
     camera->fisheye_factor = 1.0f;
     camera->lod_force = 0;
     camera->aspect_ratio = (float)render_width / (float)render_height;
@@ -495,7 +504,7 @@ int main(int argc, char** argv)
     const float mouse_sensitivity_yaw = 0.0004f;   // lacet : radians par pixel
     const float mouse_sensitivity_pitch = 0.0015f; // tangage (z_angle) par pixel
     const float pitch_limit = 1.5f;            // borne du tangage (z_angle)
-    bool mouse_look_enabled = true;
+    bool mouse_look_enabled = true; // TEMP TEST
     window.setMouseCursorVisible(false);
     const sf::Vector2i window_center = { (int)window.getSize().x / 2, (int)window.getSize().y / 2 };
     sf::Mouse::setPosition(window_center, window);
@@ -525,13 +534,16 @@ int main(int argc, char** argv)
                 case sf::Keyboard::Scan::Num9: camera->fov -= 0.2; break;
                 case sf::Keyboard::Scan::NumpadMultiply: camera->fisheye_factor = 1.0f; break;
                 case sf::Keyboard::Scan::NumpadDivide: camera->fisheye_factor = 0.0f; break;
-                // Résolution de rendu dynamique (touches AZERTY & é " ' = scancodes Num1..Num4)
-                case sf::Keyboard::Scan::Num1: dtr_graphical_context_set_render_resolution(graphical_context, 1920, 1080); break; // pleine
-                case sf::Keyboard::Scan::Num2: dtr_graphical_context_set_render_resolution(graphical_context,  960,  540); break; // /2
-                case sf::Keyboard::Scan::Num3: dtr_graphical_context_set_render_resolution(graphical_context,  480,  270); break; // /4
-                case sf::Keyboard::Scan::Num4: dtr_graphical_context_set_render_resolution(graphical_context,  240,  135); break; // /8
-                case sf::Keyboard::Scan::Num5: num_test = 4; break;
-                case sf::Keyboard::Scan::Num6: num_test = 5; s_debug_max_nb_draw_command = 0; break;
+                // Agressivité du mipmap terrain (touches AZERTY & é " ' ( - è = scancodes Num1..Num7).
+                // & = 0 (mipmaps désactivés = toujours niveau 0), puis 1..6 : plus la valeur est haute,
+                // plus on bascule tôt vers les niveaux grossiers (perf au loin, moins de détail).
+                case sf::Keyboard::Scan::Num1: camera->mipmap_aggressiveness = 0.0f; break;
+                case sf::Keyboard::Scan::Num2: camera->mipmap_aggressiveness = 1.0f; break;
+                case sf::Keyboard::Scan::Num3: camera->mipmap_aggressiveness = 2.0f; break;
+                case sf::Keyboard::Scan::Num4: camera->mipmap_aggressiveness = 3.0f; break;
+                case sf::Keyboard::Scan::Num5: camera->mipmap_aggressiveness = 4.0f; break;
+                case sf::Keyboard::Scan::Num6: camera->mipmap_aggressiveness = 5.0f; break;
+                case sf::Keyboard::Scan::Num7: camera->mipmap_aggressiveness = 6.0f; break;
                 case sf::Keyboard::Scan::Space: s_debug_max_nb_draw_command = 0; break;
                 case sf::Keyboard::Scan::H: s_debug_max_nb_draw_command--; break;
                 case sf::Keyboard::Scan::J: s_debug_max_nb_draw_command++; break;

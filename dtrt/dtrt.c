@@ -561,6 +561,395 @@ static int build_pool(dtrt_dedup* d,
 }
 
 // ---------------------------------------------------------------------------
+// Mipmap generation
+//
+// Each level L is the 2x2 merge of level L-1: column (x, y) of level L combines
+// columns (2x,2y), (2x+1,2y), (2x,2y+1), (2x+1,2y+1) of level L-1. World Z is NOT
+// rescaled, so a level-L column describes the same world silhouette as the 4^L
+// fine columns it covers (the renderer's projection stays correct).
+//
+// Merge strategy = per-Z majority vote: every source column is reconstructed into
+// an absolute-Z opaque profile, then for each unit of Z the merged column is
+// opaque iff >= 2 of the 4 sources are, with color = average of the contributors.
+// ---------------------------------------------------------------------------
+
+// One mip level's raw (un-deduplicated) columns. Level 0 aliases the builder's
+// own arrays (owned == 0); generated levels own their arrays (owned == 1).
+typedef struct
+{
+    uint32_t            width;
+    uint32_t            height;
+    uint32_t            num_columns;        // width * height
+    DTR_TerrainVoxel**  col_voxels;         // [num_columns], NULL if empty
+    uint32_t*           col_nb;             // [num_columns]
+    int16_t*            col_height_offset;  // [num_columns]
+    int                 owned;
+} dtrt_level;
+
+// Color saturation (max channel - min channel) at/above which a source voxel is
+// considered "salient" (a vivid landmark, e.g. the red/blue markers). A salient
+// source forces the merged column opaque even when it is a minority, and its color
+// is weighted heavily, so high-contrast thin features survive the 2x2 downsample
+// instead of being averaged/voted away. Tune up to keep fewer features.
+#define DTRT_MERGE_SALIENT_SAT 96u
+
+// Reusable per-call scratch for the merge: Z-indexed accumulators plus a growable
+// voxel buffer, so the per-column merge does not malloc/free on every call.
+// Colors are accumulated SATURATION-WEIGHTED (weight = 1 + saturation) so vivid
+// colors dominate dull ones instead of being diluted by a plain mean.
+typedef struct
+{
+    int32_t     cap;        // capacity of the per-Z arrays (in Z units)
+    uint8_t*    cnt;        // [cap] number of present (a != 0) sources at this Z
+    uint8_t*    sal;        // [cap] number of present *salient* sources at this Z
+    uint32_t*   wsum;       // [cap] sum of weights over ALL present sources
+    uint32_t*   wr;         // [cap] sum of weight*red   (all present)
+    uint32_t*   wg;         // [cap] sum of weight*green (all present)
+    uint32_t*   wb;         // [cap] sum of weight*blue  (all present)
+    uint32_t*   swsum;      // [cap] sum of weights over SALIENT present sources only
+    uint32_t*   swr;        // [cap] sum of weight*red   (salient only)
+    uint32_t*   swg;        // [cap] sum of weight*green (salient only)
+    uint32_t*   swb;        // [cap] sum of weight*blue  (salient only)
+    dtrt_buf    vox;        // accumulates the merged column's voxels
+} dtrt_merge_scratch;
+
+static void merge_scratch_init(dtrt_merge_scratch* s)
+{
+    s->cap = 0; s->cnt = NULL; s->sal = NULL;
+    s->wsum = NULL; s->wr = NULL; s->wg = NULL; s->wb = NULL;
+    s->swsum = NULL; s->swr = NULL; s->swg = NULL; s->swb = NULL;
+    buf_init(&s->vox);
+}
+
+static void merge_scratch_free(dtrt_merge_scratch* s)
+{
+    free(s->cnt); free(s->sal);
+    free(s->wsum); free(s->wr); free(s->wg); free(s->wb);
+    free(s->swsum); free(s->swr); free(s->swg); free(s->swb);
+    buf_free(&s->vox);
+    merge_scratch_init(s);
+}
+
+static int merge_scratch_ensure(dtrt_merge_scratch* s, int32_t need)
+{
+    if (need <= s->cap)
+        return 0;
+    int32_t cap = s->cap ? s->cap : 256;
+    while (cap < need)
+        cap *= 2;
+    uint8_t*  cnt   = (uint8_t*) realloc(s->cnt,   (size_t)cap);
+    uint8_t*  sal   = (uint8_t*) realloc(s->sal,   (size_t)cap);
+    uint32_t* wsum  = (uint32_t*)realloc(s->wsum,  (size_t)cap * sizeof(uint32_t));
+    uint32_t* wr    = (uint32_t*)realloc(s->wr,    (size_t)cap * sizeof(uint32_t));
+    uint32_t* wg    = (uint32_t*)realloc(s->wg,    (size_t)cap * sizeof(uint32_t));
+    uint32_t* wb    = (uint32_t*)realloc(s->wb,    (size_t)cap * sizeof(uint32_t));
+    uint32_t* swsum = (uint32_t*)realloc(s->swsum, (size_t)cap * sizeof(uint32_t));
+    uint32_t* swr   = (uint32_t*)realloc(s->swr,   (size_t)cap * sizeof(uint32_t));
+    uint32_t* swg   = (uint32_t*)realloc(s->swg,   (size_t)cap * sizeof(uint32_t));
+    uint32_t* swb   = (uint32_t*)realloc(s->swb,   (size_t)cap * sizeof(uint32_t));
+    if (cnt)   s->cnt   = cnt;
+    if (sal)   s->sal   = sal;
+    if (wsum)  s->wsum  = wsum;
+    if (wr)    s->wr    = wr;
+    if (wg)    s->wg    = wg;
+    if (wb)    s->wb    = wb;
+    if (swsum) s->swsum = swsum;
+    if (swr)   s->swr   = swr;
+    if (swg)   s->swg   = swg;
+    if (swb)   s->swb   = swb;
+    if (!cnt || !sal || !wsum || !wr || !wg || !wb || !swsum || !swr || !swg || !swb)
+        return -1;
+    s->cap = cap;
+    return 0;
+}
+
+// Appends a run of `len` voxels of the given color (split into <=255 chunks since
+// the height field is a uint8).
+static void merge_emit_run(dtrt_buf* out, DTR_ColorRGBA8862 color, int32_t len)
+{
+    while (len > 0)
+    {
+        int32_t chunk = len > 255 ? 255 : len;
+        DTR_TerrainVoxel v;
+        v.color = color;
+        v.height = (uint8_t)chunk;
+        buf_append(out, &v, sizeof(DTR_TerrainVoxel));
+        len -= chunk;
+    }
+}
+
+// Merges up to nsrc source columns into one. On success writes the merged column
+// (malloc'd, ownership transferred) to *out_vox / *out_nb / *out_ho; an empty
+// result yields *out_vox = NULL, *out_nb = 0. Returns 0 on success, -1 on OOM.
+static int merge_4_columns(const DTR_TerrainVoxel* const* src_vox,
+                           const uint32_t* src_nb,
+                           const int16_t* src_ho,
+                           int nsrc,
+                           dtrt_merge_scratch* s,
+                           DTR_TerrainVoxel** out_vox,
+                           uint32_t* out_nb,
+                           int16_t* out_ho)
+{
+    *out_vox = NULL;
+    *out_nb = 0;
+    *out_ho = 0;
+
+    // 1. Combined absolute-Z range over the present (non-empty) sources.
+    int32_t zmin = 0x7fffffff, zmax = -0x7fffffff;
+    int any = 0;
+    for (int i = 0; i < nsrc; i++)
+    {
+        if (src_nb[i] == 0u || src_vox[i] == NULL)
+            continue;
+        int32_t top = (int32_t)src_ho[i];
+        for (uint32_t v = 0; v < src_nb[i]; v++)
+            top += src_vox[i][v].height;
+        int32_t bottom = (int32_t)src_ho[i];
+        if (bottom < zmin) zmin = bottom;
+        if (top > zmax)    zmax = top;
+        any = 1;
+    }
+    if (!any || zmax <= zmin)
+        return 0;                       // fully empty merged column
+
+    const int32_t range = zmax - zmin;
+    if (merge_scratch_ensure(s, range) != 0)
+        return -1;
+    memset(s->cnt,   0, (size_t)range);
+    memset(s->sal,   0, (size_t)range);
+    memset(s->wsum,  0, (size_t)range * sizeof(uint32_t));
+    memset(s->wr,    0, (size_t)range * sizeof(uint32_t));
+    memset(s->wg,    0, (size_t)range * sizeof(uint32_t));
+    memset(s->wb,    0, (size_t)range * sizeof(uint32_t));
+    memset(s->swsum, 0, (size_t)range * sizeof(uint32_t));
+    memset(s->swr,   0, (size_t)range * sizeof(uint32_t));
+    memset(s->swg,   0, (size_t)range * sizeof(uint32_t));
+    memset(s->swb,   0, (size_t)range * sizeof(uint32_t));
+
+    // 2. Accumulate each present source's opaque (a != 0) voxels per Z unit,
+    //    saturation-weighted so vivid colors dominate dull ones.
+    for (int i = 0; i < nsrc; i++)
+    {
+        if (src_nb[i] == 0u || src_vox[i] == NULL)
+            continue;
+        int32_t z = (int32_t)src_ho[i];
+        for (uint32_t v = 0; v < src_nb[i]; v++)
+        {
+            const DTR_TerrainVoxel* vx = &src_vox[i][v];
+            const int32_t h = (int32_t)vx->height;
+            if (vx->color.a != 0)
+            {
+                const DTR_ColorRGBA8888 c = dtr_color_rgba8862_to_rgba8888(vx->color);
+                const uint8_t mx = c.r > c.g ? (c.r > c.b ? c.r : c.b) : (c.g > c.b ? c.g : c.b);
+                const uint8_t mn = c.r < c.g ? (c.r < c.b ? c.r : c.b) : (c.g < c.b ? c.g : c.b);
+                const uint32_t sat = (uint32_t)(mx - mn);
+                const uint32_t w = 1u + sat;                    // saturation weight
+                const int is_salient = sat >= DTRT_MERGE_SALIENT_SAT;
+                for (int32_t zz = z; zz < z + h; zz++)
+                {
+                    const int32_t k = zz - zmin;
+                    s->cnt[k]++;
+                    s->wsum[k] += w;
+                    s->wr[k]   += w * c.r;
+                    s->wg[k]   += w * c.g;
+                    s->wb[k]   += w * c.b;
+                    if (is_salient)
+                    {
+                        s->sal[k]++;
+                        s->swsum[k] += w;
+                        s->swr[k]   += w * c.r;
+                        s->swg[k]   += w * c.g;
+                        s->swb[k]   += w * c.b;
+                    }
+                }
+            }
+            z += h;
+        }
+    }
+
+    const uint8_t majority = (uint8_t)((nsrc + 1) / 2);     // 2 for nsrc == 4
+    // A Z is opaque if a majority of sources cover it OR a salient source does (so
+    // vivid thin features keep their full height instead of being voted away).
+    #define DTRT_MERGE_OPAQUE(k) (s->cnt[(k)] >= majority || s->sal[(k)] != 0)
+
+    // 3. First / last opaque Z.
+    int32_t first = -1, last = -1;
+    for (int32_t k = 0; k < range; k++)
+    {
+        if (DTRT_MERGE_OPAQUE(k))
+        {
+            if (first < 0) first = k;
+            last = k;
+        }
+    }
+    if (first < 0)
+        return 0;                       // nothing opaque -> empty merged column
+
+    // 4. RLE the [first, last] profile into voxels, splitting ONLY on opacity
+    //    (opaque vs air), not on color: each opaque run becomes a single voxel whose
+    //    color is the coverage-weighted average over the whole run. Splitting on
+    //    color instead would fragment a merged column into many thin voxels (the
+    //    averaged colors differ slightly per Z, and the effect compounds across mip
+    //    levels), which then blows max_draw_commands_per_ray in the renderer.
+    s->vox.size = 0;                    // reset (keep capacity)
+    const DTR_ColorRGBA8888 air8888 = { 0 };
+    const DTR_ColorRGBA8862 air = dtr_color_rgba8888_to_rgba8862(air8888);  // a == 0
+
+    int32_t k = first;
+    while (k <= last)
+    {
+        const int opaque = DTRT_MERGE_OPAQUE(k);
+        const int32_t run_start = k;
+        uint64_t run_wr = 0, run_wg = 0, run_wb = 0, run_wsum = 0;       // all present
+        uint64_t run_swr = 0, run_swg = 0, run_swb = 0, run_swsum = 0;   // salient only
+        while (k <= last && (DTRT_MERGE_OPAQUE(k) ? 1 : 0) == opaque)
+        {
+            if (opaque)
+            {
+                run_wr += s->wr[k]; run_wg += s->wg[k]; run_wb += s->wb[k]; run_wsum += s->wsum[k];
+                run_swr += s->swr[k]; run_swg += s->swg[k]; run_swb += s->swb[k]; run_swsum += s->swsum[k];
+            }
+            k++;
+        }
+        const int32_t run_len = k - run_start;
+        if (opaque)
+        {
+            // If a salient source contributed anywhere in this run, its color wins
+            // outright (averaged among salient only) so vivid landmarks stay vivid no
+            // matter how many dull neighbours surround them; otherwise plain weighted mean.
+            const uint64_t den = run_swsum ? run_swsum : run_wsum;
+            const uint64_t cr = run_swsum ? run_swr : run_wr;
+            const uint64_t cg = run_swsum ? run_swg : run_wg;
+            const uint64_t cb = run_swsum ? run_swb : run_wb;
+            DTR_ColorRGBA8888 avg;
+            avg.r = (uint8_t)(cr / den);
+            avg.g = (uint8_t)(cg / den);
+            avg.b = (uint8_t)(cb / den);
+            avg.a = 255;
+            merge_emit_run(&s->vox, dtr_color_rgba8888_to_rgba8862(avg), run_len);
+        }
+        else
+        {
+            merge_emit_run(&s->vox, air, run_len);
+        }
+    }
+
+    #undef DTRT_MERGE_OPAQUE
+
+    if (s->vox.oom)
+        return -1;
+
+    const uint32_t nb = (uint32_t)(s->vox.size / sizeof(DTR_TerrainVoxel));
+    DTR_TerrainVoxel* copy = (DTR_TerrainVoxel*)malloc((size_t)nb * sizeof(DTR_TerrainVoxel));
+    if (!copy)
+        return -1;
+    memcpy(copy, s->vox.data, (size_t)nb * sizeof(DTR_TerrainVoxel));
+
+    *out_vox = copy;
+    *out_nb = nb;
+    *out_ho = (int16_t)(zmin + first);
+    return 0;
+}
+
+static void free_levels(dtrt_level* levels, uint8_t count)
+{
+    for (uint8_t L = 0; L < count; L++)
+    {
+        if (!levels[L].owned)
+            continue;
+        if (levels[L].col_voxels)
+        {
+            for (uint32_t c = 0; c < levels[L].num_columns; c++)
+                free(levels[L].col_voxels[c]);
+            free(levels[L].col_voxels);
+        }
+        free(levels[L].col_nb);
+        free(levels[L].col_height_offset);
+    }
+}
+
+// Builds the full mip pyramid. levels[0] aliases the builder; levels[1..] are
+// generated and owned. Writes the level count to *out_count. Returns 0 on
+// success, -1 on OOM (already-built levels are freed by the caller).
+static int build_mip_levels(const dtrt_terrain* t, dtrt_level* levels, uint8_t* out_count)
+{
+    memset(levels, 0, sizeof(dtrt_level) * DTR_TERRAIN_MAP_MAX_MIP_LEVELS);
+
+    levels[0].width = t->width;
+    levels[0].height = t->height;
+    levels[0].num_columns = t->num_columns;
+    levels[0].col_voxels = t->col_voxels;
+    levels[0].col_nb = t->col_nb;
+    levels[0].col_height_offset = t->col_height_offset;
+    levels[0].owned = 0;
+
+    dtrt_merge_scratch scratch;
+    merge_scratch_init(&scratch);
+
+    uint8_t count = 1;
+    while (count < DTR_TERRAIN_MAP_MAX_MIP_LEVELS &&
+           (levels[count - 1].width >> 1) >= 1u &&
+           (levels[count - 1].height >> 1) >= 1u)
+    {
+        const dtrt_level* prev = &levels[count - 1];
+        dtrt_level* cur = &levels[count];
+        cur->width = prev->width >> 1;
+        cur->height = prev->height >> 1;
+        cur->num_columns = cur->width * cur->height;
+        cur->owned = 1;
+        cur->col_voxels        = (DTR_TerrainVoxel**)calloc(cur->num_columns, sizeof(DTR_TerrainVoxel*));
+        cur->col_nb            = (uint32_t*)calloc(cur->num_columns, sizeof(uint32_t));
+        cur->col_height_offset = (int16_t*)calloc(cur->num_columns, sizeof(int16_t));
+        if (!cur->col_voxels || !cur->col_nb || !cur->col_height_offset)
+        {
+            count++;                    // include the partial level so the caller frees it
+            merge_scratch_free(&scratch);
+            *out_count = count;
+            return -1;
+        }
+
+        for (uint32_t yy = 0; yy < cur->height; yy++)
+        {
+            for (uint32_t xx = 0; xx < cur->width; xx++)
+            {
+                const uint32_t i00 = dtrt_zorder(2u * xx,      2u * yy);
+                const uint32_t i10 = dtrt_zorder(2u * xx + 1u, 2u * yy);
+                const uint32_t i01 = dtrt_zorder(2u * xx,      2u * yy + 1u);
+                const uint32_t i11 = dtrt_zorder(2u * xx + 1u, 2u * yy + 1u);
+                const DTR_TerrainVoxel* src_vox[4] = {
+                    prev->col_voxels[i00], prev->col_voxels[i10],
+                    prev->col_voxels[i01], prev->col_voxels[i11] };
+                const uint32_t src_nb[4] = {
+                    prev->col_nb[i00], prev->col_nb[i10], prev->col_nb[i01], prev->col_nb[i11] };
+                const int16_t src_ho[4] = {
+                    prev->col_height_offset[i00], prev->col_height_offset[i10],
+                    prev->col_height_offset[i01], prev->col_height_offset[i11] };
+
+                const uint32_t dst = dtrt_zorder(xx, yy);
+                DTR_TerrainVoxel* mvox = NULL;
+                uint32_t mnb = 0;
+                int16_t mho = 0;
+                if (merge_4_columns(src_vox, src_nb, src_ho, 4, &scratch, &mvox, &mnb, &mho) != 0)
+                {
+                    count++;
+                    merge_scratch_free(&scratch);
+                    *out_count = count;
+                    return -1;
+                }
+                cur->col_voxels[dst] = mvox;
+                cur->col_nb[dst] = mnb;
+                cur->col_height_offset[dst] = mho;
+            }
+        }
+        count++;
+    }
+
+    merge_scratch_free(&scratch);
+    *out_count = count;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // Save
 // ---------------------------------------------------------------------------
 
@@ -570,25 +959,49 @@ dtrt_result dtrt_save(const dtrt_terrain* t, const char* path)
         return DTRT_ERR_INVALID_ARG;
 
     dtrt_result result = DTRT_OK;
+    const uint32_t NO_SEQ = 0xFFFFFFFFu;
 
-    // 1. Intern distinct column sequences (exact dedup).
-    dtrt_dedup dedup;
-    if (dedup_init(&dedup, t->num_columns) != 0)
+    // 0. Build the full mip pyramid (level 0 aliases the builder).
+    dtrt_level levels[DTR_TERRAIN_MAP_MAX_MIP_LEVELS];
+    uint8_t mip_level_count = 0;
+    if (build_mip_levels(t, levels, &mip_level_count) != 0)
+    {
+        free_levels(levels, mip_level_count);
         return DTRT_ERR_OOM;
+    }
 
-    uint32_t* col_distinct = (uint32_t*)malloc((size_t)t->num_columns * sizeof(uint32_t));
+    uint32_t total_columns = 0;
+    for (uint8_t L = 0; L < mip_level_count; L++)
+        total_columns += levels[L].num_columns;
+
+    // 1. Intern distinct column sequences across ALL levels (exact dedup), so the
+    //    voxel pool is shared and index_start_voxel is a global offset.
+    dtrt_dedup dedup;
+    if (dedup_init(&dedup, total_columns) != 0)
+    {
+        free_levels(levels, mip_level_count);
+        return DTRT_ERR_OOM;
+    }
+
+    uint32_t* col_distinct = (uint32_t*)malloc((size_t)total_columns * sizeof(uint32_t));
     if (!col_distinct)
     {
         dedup_free(&dedup);
+        free_levels(levels, mip_level_count);
         return DTRT_ERR_OOM;
     }
-    const uint32_t NO_SEQ = 0xFFFFFFFFu;
-    for (uint32_t c = 0; c < t->num_columns; c++)
+    uint32_t base = 0;                      // running base into col_distinct per level
+    for (uint8_t L = 0; L < mip_level_count; L++)
     {
-        if (t->col_nb[c] == 0u || t->col_voxels[c] == NULL)
-            col_distinct[c] = NO_SEQ;
-        else
-            col_distinct[c] = dedup_intern(&dedup, t->col_voxels[c], t->col_nb[c]);
+        const dtrt_level* lv = &levels[L];
+        for (uint32_t c = 0; c < lv->num_columns; c++)
+        {
+            if (lv->col_nb[c] == 0u || lv->col_voxels[c] == NULL)
+                col_distinct[base + c] = NO_SEQ;
+            else
+                col_distinct[base + c] = dedup_intern(&dedup, lv->col_voxels[c], lv->col_nb[c]);
+        }
+        base += lv->num_columns;
     }
 
     // 2. Merge into a shared pool (exact + sub-portion reuse).
@@ -598,38 +1011,48 @@ dtrt_result dtrt_save(const dtrt_terrain* t, const char* path)
     {
         free(col_distinct);
         dedup_free(&dedup);
+        free_levels(levels, mip_level_count);
         return DTRT_ERR_OOM;
     }
 
-    // 3. Build the SoA payload (delta-coded where it helps).
+    // 3. Build the SoA payload (delta-coded where it helps). Each level's column
+    //    streams are emitted in turn, then the single shared voxel pool.
     dtrt_buf payload;
     buf_init(&payload);
     buf_u32(&payload, t->width);
     buf_u32(&payload, t->height);
-    buf_u32(&payload, t->num_columns);
+    buf_u32(&payload, t->num_columns);      // level 0 column count
     buf_u32(&payload, pool_count);
+    buf_u8(&payload, mip_level_count);
 
-    // index_start_voxel: delta-coded (mostly sequential -> tiny repeated deltas)
-    uint32_t prev_off = 0;
-    for (uint32_t c = 0; c < t->num_columns; c++)
+    base = 0;
+    for (uint8_t L = 0; L < mip_level_count; L++)
     {
-        uint32_t id = col_distinct[c];
-        uint32_t off = (id == NO_SEQ) ? 0u : dedup.distinct[id].offset;
-        buf_u32(&payload, off - prev_off);
-        prev_off = off;
+        const dtrt_level* lv = &levels[L];
+        // index_start_voxel: delta-coded per level (reset prev to 0 at each level)
+        uint32_t prev_off = 0;
+        for (uint32_t c = 0; c < lv->num_columns; c++)
+        {
+            uint32_t id = col_distinct[base + c];
+            uint32_t off = (id == NO_SEQ) ? 0u : dedup.distinct[id].offset;
+            buf_u32(&payload, off - prev_off);
+            prev_off = off;
+        }
+        // nb_voxels: raw (small, often constant -> compresses to runs)
+        for (uint32_t c = 0; c < lv->num_columns; c++)
+            buf_u16(&payload, (uint16_t)lv->col_nb[c]);
+        // height_offset: raw i16
+        for (uint32_t c = 0; c < lv->num_columns; c++)
+            buf_u16(&payload, (uint16_t)lv->col_height_offset[c]);
+        base += lv->num_columns;
     }
-    // nb_voxels: raw (small, often constant -> compresses to runs)
-    for (uint32_t c = 0; c < t->num_columns; c++)
-        buf_u16(&payload, (uint16_t)t->col_nb[c]);
-    // height_offset: raw i16
-    for (uint32_t c = 0; c < t->num_columns; c++)
-        buf_u16(&payload, (uint16_t)t->col_height_offset[c]);
-    // voxel pool
+    // voxel pool (shared)
     buf_append(&payload, pool, (size_t)pool_count * 4u);
 
     free(pool);
     free(col_distinct);
     dedup_free(&dedup);
+    free_levels(levels, mip_level_count);
 
     if (payload.oom)
     {
@@ -737,8 +1160,8 @@ dtrt_result dtrt_load(const char* path, DTR_TerrainMapVoxel* out_map)
     }
     free(comp);
 
-    // Parse the SoA payload.
-    if (uncompressed_size < 16u)
+    // Parse the SoA payload (v2: per-level column streams + one shared pool).
+    if (uncompressed_size < 17u)
     {
         free(payload);
         return DTRT_ERR_CORRUPT;
@@ -746,62 +1169,91 @@ dtrt_result dtrt_load(const char* path, DTR_TerrainMapVoxel* out_map)
     const uint8_t* p = payload;
     uint32_t width       = rd_u32(p +  0);
     uint32_t height      = rd_u32(p +  4);
-    uint32_t num_columns = rd_u32(p +  8);
+    uint32_t num_columns = rd_u32(p +  8);      // level 0 column count
     uint32_t pool_count  = rd_u32(p + 12);
+    uint8_t  mip_level_count = p[16];
 
-    // Validate sizes against the payload length to avoid out-of-bounds reads.
-    uint64_t need = 16ull
-        + (uint64_t)num_columns * 4ull       // index_start deltas
-        + (uint64_t)num_columns * 2ull       // nb_voxels
-        + (uint64_t)num_columns * 2ull       // height_offset
-        + (uint64_t)pool_count  * 4ull;      // pool
+    // Validate the header and reconstruct the expected payload size.
     if (!dtrt_is_pow2(width) || !dtrt_is_pow2(height) ||
         (uint64_t)width * height != num_columns ||
-        need != (uint64_t)uncompressed_size)
+        mip_level_count < 1u || mip_level_count > DTR_TERRAIN_MAP_MAX_MIP_LEVELS ||
+        (width >> (mip_level_count - 1u)) == 0u || (height >> (mip_level_count - 1u)) == 0u)
     {
         free(payload);
         return DTRT_ERR_CORRUPT;
     }
 
-    DTR_TerrainVoxelColumn* columns =
-        (DTR_TerrainVoxelColumn*)malloc((size_t)num_columns * sizeof(DTR_TerrainVoxelColumn));
+    uint64_t need = 17ull;
+    for (uint8_t L = 0; L < mip_level_count; L++)
+    {
+        uint64_t ncol = (uint64_t)(width >> L) * (uint64_t)(height >> L);
+        need += ncol * 8ull;                    // 4 (offset delta) + 2 (nb) + 2 (height_offset)
+    }
+    need += (uint64_t)pool_count * 4ull;
+    if (need != (uint64_t)uncompressed_size)
+    {
+        free(payload);
+        return DTRT_ERR_CORRUPT;
+    }
+
     DTR_TerrainVoxel* pool =
         (DTR_TerrainVoxel*)malloc((size_t)(pool_count ? pool_count : 1u) * sizeof(DTR_TerrainVoxel));
-    if (!columns || !pool)
+    if (!pool)
     {
-        free(columns); free(pool); free(payload);
+        free(payload);
         return DTRT_ERR_OOM;
     }
 
-    const uint8_t* p_off = payload + 16;
-    const uint8_t* p_nb  = p_off + (size_t)num_columns * 4u;
-    const uint8_t* p_ho  = p_nb  + (size_t)num_columns * 2u;
-    const uint8_t* p_pool = p_ho + (size_t)num_columns * 2u;
-
-    uint32_t off = 0;
-    for (uint32_t c = 0; c < num_columns; c++)
-    {
-        off += rd_u32(p_off + (size_t)c * 4u);          // un-delta
-        uint16_t nb = rd_u16(p_nb + (size_t)c * 2u);
-        int16_t  ho = (int16_t)rd_u16(p_ho + (size_t)c * 2u);
-
-        if ((uint64_t)off + nb > pool_count)            // slice must be in range
-        {
-            free(columns); free(pool); free(payload);
-            return DTRT_ERR_CORRUPT;
-        }
-        columns[c].index_start_voxel = off;
-        columns[c].nb_voxels = nb;
-        columns[c].height_offset = ho;
-    }
-
-    memcpy(pool, p_pool, (size_t)pool_count * 4u);
-    free(payload);
-
+    // Zero the output so a mid-parse failure can be cleaned up via dtrt_free_loaded_map.
+    memset(out_map, 0, sizeof(*out_map));
     out_map->width = (DTR_ETerrainMapDimension)width;
     out_map->height = (DTR_ETerrainMapDimension)height;
-    out_map->columns = columns;
     out_map->voxel_pool = pool;
+    out_map->mip_level_count = mip_level_count;
+
+    const uint8_t* cur = payload + 17;
+    for (uint8_t L = 0; L < mip_level_count; L++)
+    {
+        const uint32_t ncol = (width >> L) * (height >> L);
+        DTR_TerrainVoxelColumn* columns =
+            (DTR_TerrainVoxelColumn*)malloc((size_t)ncol * sizeof(DTR_TerrainVoxelColumn));
+        if (!columns)
+        {
+            free(payload);
+            dtrt_free_loaded_map(out_map);
+            return DTRT_ERR_OOM;
+        }
+        out_map->mip_columns[L] = columns;
+
+        const uint8_t* p_off = cur;
+        const uint8_t* p_nb  = p_off + (size_t)ncol * 4u;
+        const uint8_t* p_ho  = p_nb  + (size_t)ncol * 2u;
+
+        uint32_t off = 0;
+        for (uint32_t c = 0; c < ncol; c++)
+        {
+            off += rd_u32(p_off + (size_t)c * 4u);      // un-delta (per level)
+            uint16_t nb = rd_u16(p_nb + (size_t)c * 2u);
+            int16_t  ho = (int16_t)rd_u16(p_ho + (size_t)c * 2u);
+
+            if ((uint64_t)off + nb > pool_count)        // slice must be in range
+            {
+                free(payload);
+                dtrt_free_loaded_map(out_map);
+                return DTRT_ERR_CORRUPT;
+            }
+            columns[c].index_start_voxel = off;
+            columns[c].nb_voxels = nb;
+            columns[c].height_offset = ho;
+        }
+        cur = p_ho + (size_t)ncol * 2u;
+    }
+
+    // Shared voxel pool follows all the per-level column streams.
+    memcpy(pool, cur, (size_t)pool_count * 4u);
+    free(payload);
+
+    out_map->columns = out_map->mip_columns[0];     // alias for compatibility
     return DTRT_OK;
 }
 
@@ -809,8 +1261,13 @@ void dtrt_free_loaded_map(DTR_TerrainMapVoxel* map)
 {
     if (!map)
         return;
-    free(map->columns);
+    for (uint8_t L = 0; L < map->mip_level_count; L++)
+    {
+        free(map->mip_columns[L]);
+        map->mip_columns[L] = NULL;
+    }
     free(map->voxel_pool);
-    map->columns = NULL;
     map->voxel_pool = NULL;
+    map->columns = NULL;            // aliased mip_columns[0], already freed
+    map->mip_level_count = 0;
 }

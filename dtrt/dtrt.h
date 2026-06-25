@@ -45,7 +45,7 @@ extern "C" {
 #  define DTRT_API
 #endif
 
-#define DTRT_VERSION 1u
+#define DTRT_VERSION 2u
 
 /**
 * @brief Result codes returned by the dtrt API.

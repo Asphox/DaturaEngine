@@ -67,12 +67,19 @@ typedef enum DTR_ETerrainMapDimension
     DTR_ETMD_8192 =    8192,
 }DTR_ETerrainMapDimension;
 
+// Maximum number of mipmap levels: a 8192-wide map has log2(8192)=13 halvings down
+// to 1, so 14 levels including level 0.
+#define DTR_TERRAIN_MAP_MAX_MIP_LEVELS 14
+
 typedef struct DTR_TerrainMapVoxel
 {
-	DTR_ETerrainMapDimension	    width;
+	DTR_ETerrainMapDimension	    width;          // level 0 dimensions
 	DTR_ETerrainMapDimension	    height;
-    DTR_TerrainVoxelColumn*         columns;
-	DTR_TerrainVoxel*               voxel_pool;
+    DTR_TerrainVoxelColumn*         columns;        // == mip_columns[0] (kept as an alias for compatibility)
+	DTR_TerrainVoxel*               voxel_pool;     // SHARED by every mip level (index_start_voxel is global)
+    uint8_t                         mip_level_count;    // >= 1 (1 means no mipmaps, only level 0)
+    // Per-level column arrays. Level L has (width>>L)*(height>>L) columns in Morton z-order.
+    DTR_TerrainVoxelColumn*         mip_columns[DTR_TERRAIN_MAP_MAX_MIP_LEVELS];
 }DTR_TerrainMapVoxel;
 
 /**
