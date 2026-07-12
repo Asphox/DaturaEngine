@@ -317,6 +317,9 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
 
             const uint16_t zbuffer_distance = u_current_distance * zbuffer_16_unorm;
             const uint32_t zbuffer_distance_pack32 = (uint32_t)zbuffer_distance | ((uint32_t)zbuffer_distance << 16);
+            // Broadcast the 32-bit pack (2 zbuffer entries) across a 256-bit lane once
+            // per step, so the per-section zbuffer fill below stores 16 entries at a time.
+            const __m256i zbuffer_distance_pack256 = _mm256_set1_epi32((int)zbuffer_distance_pack32);
             const float common_global_height_offset = height_offset + x_angle_column_y_screen_offset;
             // for each voxel in the current batch
             for (uint32_t i_voxel = 0; i_voxel < nb_voxels_in_column; i_voxel++)
@@ -422,9 +425,15 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                         // fill zbuffer section
                         const uint32_t u_visible_start_pack = u_visible_start >> 1;
                         const uint32_t u_visible_end_pack = u_visible_end >> 1;
-                        for (uint32_t i_line = u_visible_start_pack; i_line <= u_visible_end_pack; ++i_line)
                         {
-                            zbuffer32[i_line] = zbuffer_distance_pack32;
+                            uint32_t i_line = u_visible_start_pack;
+                            // AVX2: 8 packs = 16 zbuffer entries per store (unaligned; base
+                            // alignment of zbuffer32 is not guaranteed). Scalar tail finishes
+                            // the < 8 remaining packs, preserving the original inclusive bound.
+                            for (; i_line + 8u <= u_visible_end_pack + 1u; i_line += 8u)
+                                _mm256_storeu_si256((__m256i*)(zbuffer32 + i_line), zbuffer_distance_pack256);
+                            for (; i_line <= u_visible_end_pack; ++i_line)
+                                zbuffer32[i_line] = zbuffer_distance_pack32;
                         }
                         // if odd count
                         if (u_visible_end & 1)
