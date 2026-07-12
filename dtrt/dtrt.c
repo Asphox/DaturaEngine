@@ -961,7 +961,10 @@ dtrt_result dtrt_save(const dtrt_terrain* t, const char* path)
             buf_u16(&payload, (uint16_t)lv->col_height_offset[c]);
         base += lv->num_columns;
     }
-    // voxel pool (shared)
+    // voxel pool (shared). Kept as AoS [r g ba h] per voxel: the pool compresses
+    // via LZ matches on repeated 4-byte voxel runs (reused column shapes), so
+    // splitting into byte planes destroys those matches and balloons the file
+    // (measured +240..270% on dust2). Do NOT deinterleave.
     buf_append(&payload, pool, (size_t)pool_count * 4u);
 
     free(pool);
@@ -1183,7 +1186,7 @@ dtrt_result dtrt_load(const char* path, DTR_TerrainMapVoxel* out_map)
         cur = p_ho + (size_t)ncol * 2u;
     }
 
-    // Shared voxel pool follows all the per-level column streams.
+    // Shared voxel pool follows all the per-level column streams (AoS, see save).
     memcpy(pool, cur, (size_t)pool_count * 4u);
     free(payload);
 
