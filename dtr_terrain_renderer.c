@@ -4,12 +4,23 @@
 #include "dtr.h"
 #include "dtr_draw_command.h"
 #include <math.h>
+#include <stdlib.h>
 #include <emmintrin.h>
 #include <immintrin.h>
 
 #define DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE 32
 #define DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_VOXEL_DISTANCE (DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE/2)
+// Max disjoint unpainted screen bands tracked per ray. Surface-voxelized maps
+// (arches/tunnels/thin structures) produce many more disjoint bands than a plain
+// heightfield: if this is exceeded, the "above the voxel" band is dropped and
+// never repainted -> permanent black holes, biased toward the top of the screen.
 #define DTR_TERRAIN_RENDERER_MAX_UNDRAWN_SECTION_BY_RAY 8
+
+// Debug: when a ray exhausts max_draw_commands_per_ray (its column had more
+// visible detail than the per-ray budget allows), repaint its last draw command
+// MAGENTA and stretch it from the stopping voxel up to the top of the screen, so
+// over-budget columns are obvious on screen. Compiled out entirely when undefined.
+//#define DTR_DEBUG_MARK_RAY_DRAW_COMMAND_OVERFLOW
 
 typedef struct DTR_ColumnSection
 {
@@ -24,6 +35,48 @@ typedef struct DTR_TerrainRendererTaskContext
     uint16_t index_ray_start;
     uint16_t index_ray_end;
 }DTR_TerrainRendererTaskContext;
+
+// ---------------------------------------------------------------------------
+// Horizontal draw-command fusion (coalescence).
+//
+// Adjacent screen columns very often produce the identical vertical span (same
+// bot, top and color): flat ground, sky, continuous colour bands. Each repeat
+// is one extra FILLED_RECT / quad. Horizontal fusion keeps ONE command and
+// widens it across those columns (right += 1) instead of emitting new ones.
+//
+// It runs inline during emission -- the neighbour column's commands are still
+// cache-hot -- right after the existing vertical merge. A per-row index gives
+// an O(1) lookup of the previous ray's span at a given bottom row; a ray-index
+// stamp avoids clearing the index every ray. Correctness does NOT rely on the
+// index being exact: the candidate's bot/top/color/right are re-checked before
+// merging, so a stale slot can only cost a missed merge, never a wrong one.
+// Each task only widens commands inside its own claimed buffer slice, so this
+// is safe under the parallel renderer (no cross-task writes).
+//
+// Set to 0 to restore the previous (per-column) behaviour for A/B comparison.
+#define DTR_TERRAIN_HFUSION 1
+
+#if DTR_TERRAIN_HFUSION
+typedef struct DTR_HFusionSlot
+{
+    DTR_DrawCommand*    cmd;    // last command written at this bottom row
+    uint16_t            ray;    // ray index that wrote it (stamp; avoids clearing)
+}DTR_HFusionSlot;
+
+// Register command `pc` (a FILLED_RECT) as the current ray's span at its bottom
+// row. Relies on `hidx` and `i_ray` being in scope (render task only). No-op if
+// the index could not be allocated.
+#define DTR_HFUSION_REGISTER(pc)                                               \
+    do {                                                                       \
+        if (hidx) {                                                            \
+            const uint16_t _rb = (uint16_t)(pc)->filled_rect.bot;              \
+            hidx[_rb].cmd = (pc);                                              \
+            hidx[_rb].ray = i_ray;                                             \
+        }                                                                      \
+    } while (0)
+#else
+#define DTR_HFUSION_REGISTER(pc) ((void)0)
+#endif
 
 void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
 {
@@ -113,6 +166,13 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
     DTR_ColumnSection undrawn_sections[DTR_TERRAIN_RENDERER_MAX_UNDRAWN_SECTION_BY_RAY];
 
     DTR_DrawCommand* p_current_draw_command = draw_commands;
+
+#if DTR_TERRAIN_HFUSION
+    // Per-row horizontal-fusion index (see top of file). Allocated once per task;
+    // a NULL result (OOM) simply disables fusion for this task, rendering falls
+    // back to per-column emission. bot is always in [0, render_height].
+    DTR_HFusionSlot* restrict hidx = (DTR_HFusionSlot*)calloc((size_t)render_height + 1u, sizeof(DTR_HFusionSlot));
+#endif
 
     for (uint16_t i_ray = i_start_ray; i_ray <= i_end_ray; i_ray++)
     {
@@ -208,6 +268,18 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
         uint16_t u_current_distance = 0;
         int step_index = 0;
 
+        // Vertical-continuity ("ybuffer") state. The ray samples distance in discrete steps,
+        // so a surface that rises more than one pixel between two steps leaves unpainted rows
+        // in between (worst on thin voxels and across mip-level steps where the step doubles):
+        // we see through to whatever is behind. We remember the PREVIOUS step's projection
+        // (offset + scale/d) and re-project each opaque voxel's own world height at that
+        // distance, then pull its bottom edge down to there. Re-projecting the voxel's OWN
+        // height (not a tracked frontier) means a ceiling only bridges its own ~1px step
+        // motion and never reaches down across the air gap to the floor below it.
+        _Bool  has_prev_step = 0;
+        float  prev_common_global_height_offset = 0.0f;
+        float  prev_scale_factor_height_times_rdistance = 0.0f;
+
         while (current_distance < ray_range_max_distance)
         {
             const int current_info_index = dtr_fast_pmod2p(step_index, DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE);
@@ -267,6 +339,22 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                 current_voxel_screen_height_end = dtr_fast_fclampf(current_voxel_screen_height_end, 0.f, screen_height);
                 const _Bool is_new_voxel_opaque = p_current_voxel->color.a == 3;
 
+                // Vertical-continuity fill (see the per-ray comment above). Bridge the inter-step
+                // gap by lowering this voxel's bottom to where its OWN bottom edge projected one
+                // distance-step ago. That target is this same surface's previous position, so the
+                // fill spans exactly the step's screen motion of this surface and nothing else: a
+                // floor/ceiling air gap is preserved (the ceiling re-projects to just above itself,
+                // never down to the floor) and mip-step transitions are handled (bigger step => the
+                // re-projected target is just proportionally further down). undrawn_sections still
+                // clips the widened span, so already-painted/occluded rows are untouched.
+                if (is_new_voxel_opaque && has_prev_step)
+                {
+                    const float prev_bottom = prev_common_global_height_offset
+                        + prev_scale_factor_height_times_rdistance * current_voxel_height_start;
+                    if (prev_bottom < current_voxel_screen_height_start)
+                        current_voxel_screen_height_start = prev_bottom < 0.0f ? 0.0f : prev_bottom;
+                }
+
                 // Determines what sections of the voxel can be drawn (common with undrawn sections) and creates a draw command for each visisble section
                 // Then updates the undrawn sections array (only if voxel is opaque)
                 for (uint8_t i_undrawn_section = 0; i_undrawn_section < nb_undrawn_sections; i_undrawn_section++)
@@ -292,8 +380,13 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                         if (is_new_voxel_opaque)
                         {
                             // Update the undrawn sections list. This is the crucial part.
-                            const _Bool covers_bottom = visible_start <= p_current_undrawn_section->height_start;
-                            const _Bool covers_top = visible_end >= p_current_undrawn_section->height_end;
+                            // Compare in the SAME integer (pixel) space as the assignments
+                            // below (u_visible_start/u_visible_end). Comparing the floats
+                            // here while assigning the rounded ints could collapse one side
+                            // of a "middle split" to height_start == height_end, creating
+                            // 0px-tall sections that pile up and saturate the array.
+                            const _Bool covers_bottom = u_visible_start <= p_current_undrawn_section->height_start;
+                            const _Bool covers_top = u_visible_end >= p_current_undrawn_section->height_end;
                             if (covers_bottom && covers_top) // Case A: The voxel completely covers the section.
                             {
                                 const size_t elements_to_move = (nb_undrawn_sections - 1) - i_undrawn_section;
@@ -338,6 +431,8 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                             zbuffer[u_visible_end - 1] = zbuffer_distance;
 
 
+                        // Vertical merge: extend the last one/two commands of THIS ray
+                        // when the span continues the same colour with an adjacent edge.
                         if (p_current_draw_command >= draw_commands + 2)
                         {
                             DTR_DrawCommand* const p_n_1 = p_current_draw_command - 1;
@@ -350,11 +445,13 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                                 if (p_n_1->filled_rect.top == cmd.filled_rect.bot)
                                 {
                                     p_n_1->filled_rect.top = cmd.filled_rect.top;
+                                    DTR_HFUSION_REGISTER(p_n_1);
                                     continue;
                                 }
                                 else if (p_n_1->filled_rect.bot == cmd.filled_rect.top)
                                 {
                                     p_n_1->filled_rect.bot = cmd.filled_rect.bot;
+                                    DTR_HFUSION_REGISTER(p_n_1);
                                     continue;
                                 }
                             }
@@ -363,23 +460,57 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                                 if (p_n_2->filled_rect.top == cmd.filled_rect.bot)
                                 {
                                     p_n_2->filled_rect.top = cmd.filled_rect.top;
+                                    DTR_HFUSION_REGISTER(p_n_2);
                                     continue;
                                 }
                                 else if (p_n_2->filled_rect.bot == cmd.filled_rect.top)
                                 {
                                     p_n_2->filled_rect.bot = cmd.filled_rect.bot;
+                                    DTR_HFUSION_REGISTER(p_n_2);
                                     continue;
                                 }
                             }
                         }
+
+#if DTR_TERRAIN_HFUSION
+                        // Horizontal merge: if the previous ray (column i_ray-1) drew an
+                        // identical span at this bottom row, widen it rightward instead of
+                        // emitting a new command. The bot/top/color/right re-check keeps
+                        // this correct even if the index slot is stale.
+                        if (hidx)
+                        {
+                            const uint16_t kb = (uint16_t)cmd.filled_rect.bot;
+                            DTR_DrawCommand* const c = (hidx[kb].ray == (uint16_t)(i_ray - 1)) ? hidx[kb].cmd : (DTR_DrawCommand*)0;
+                            if (c
+                                && c->filled_rect.bot == cmd.filled_rect.bot
+                                && c->filled_rect.right == (int16_t)i_ray
+                                && c->filled_rect.top == cmd.filled_rect.top
+                                && c->filled_rect.color.rgba == cmd.filled_rect.color.rgba)
+                            {
+                                c->filled_rect.right = (int16_t)(i_ray + 1);
+                                hidx[kb].cmd = c;
+                                hidx[kb].ray = i_ray;
+                                continue;
+                            }
+                        }
+#endif
+
                         *p_current_draw_command = cmd;
+                        DTR_HFUSION_REGISTER(p_current_draw_command);
                         ++p_current_draw_command;
                         // we hit the maximum number of draw commands for this ray ... you must stop
                         if (p_current_draw_command >= p_ray_end_draw_command)
+                        {
                             goto lbl_end_ray;
+                        }
                     }
                 }
             }
+
+            // remember this step's projection so the next step can re-project surfaces onto it
+            prev_common_global_height_offset = common_global_height_offset;
+            prev_scale_factor_height_times_rdistance = scale_factor_height_times_rdistance;
+            has_prev_step = 1;
 
             // if the column is fully drawn (no more undrawn section) => we can step out
             if (nb_undrawn_sections == 0)
@@ -403,7 +534,10 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
         p_current_draw_command->type = DTR_DCT_JUMP;
         p_current_draw_command->jump.value = max_draw_commanbs_task - emitted_draw_commands;
     }
-    
+
+#if DTR_TERRAIN_HFUSION
+    free(hidx);
+#endif
 }
 
 #define MAX_TERRAIN_RENDERER_WORKER_COUNT 256

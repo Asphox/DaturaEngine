@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Tests">
+      <UniqueIdentifier>{11111111-1111-1111-1111-111111111111}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Engine under test">
+      <UniqueIdentifier>{22222222-2222-2222-2222-222222222222}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ThirdParty">
+      <UniqueIdentifier>{33333333-3333-3333-3333-333333333333}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="doctest_main.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="test_dtrt.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="..\dtrt\dtrt.c">
+      <Filter>Engine under test</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdParties\zstd\zstd_unity.c">
+      <Filter>ThirdParty</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="..\ThirdParties\doctest\doctest.h">
+      <Filter>ThirdParty</Filter>
+    </ClInclude>
+    <ClInclude Include="..\dtrt\dtrt.h">
+      <Filter>Engine under test</Filter>
+    </ClInclude>
+    <ClInclude Include="..\dtr_terrain_renderer.h">
+      <Filter>Engine under test</Filter>
+    </ClInclude>
+    <ClInclude Include="..\dtr_color.h">
+      <Filter>Engine under test</Filter>
+    </ClInclude>
+  </ItemGroup>
+</Project>

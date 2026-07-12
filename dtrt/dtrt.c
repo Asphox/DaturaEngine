@@ -8,6 +8,19 @@
 #include <stdio.h>
 #include <assert.h>
 
+#include <zstd.h>
+
+// Payload compression tuning (save side). The payload is dominated by long,
+// low-entropy runs that repeat across the whole map, so long-distance matching
+// with a large window is what actually pays off here.
+//   - level 19 is the strongest setting below zstd's --ultra tier (good ratio,
+//     reasonable encoder memory). Bump toward ZSTD_maxCLevel() (22) for a bit
+//     more if save time / RAM are not a concern.
+//   - windowLog 27 (128 MiB) is the default decoder window limit, so streams
+//     decode without raising ZSTD_d_windowLogMax on load.
+#define DTRT_ZSTD_LEVEL       19
+#define DTRT_ZSTD_WINDOW_LOG  27
+
 // A voxel is exactly 4 bytes (color RGBA8862 = 3 bytes + height = 1 byte). The
 // whole format relies on this: voxels are hashed / compared as raw uint32.
 typedef char dtrt_static_assert_voxel_size[(sizeof(DTR_TerrainVoxel) == 4) ? 1 : -1];
@@ -161,155 +174,33 @@ static void buf_u16(dtrt_buf* b, uint16_t v){ uint8_t t[2] = { (uint8_t)v, (uint
 static void buf_u32(dtrt_buf* b, uint32_t v){ uint8_t t[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) }; buf_append(b, t, 4); }
 
 // ---------------------------------------------------------------------------
-// Built-in LZ codec (LZSS: 8 flag bits per group, 2-byte offset + LZ4-style
-// length extension per match). Simple, fast, and effective on the highly
-// repetitive SoA/delta payload produced below.
+// Hash helper for the column sub-portion index (build_pool, below).
+//
+// The bulk payload is compressed by zstd (see dtrt_save / dtrt_load), not by a
+// hand-rolled codec. zstd's large window + long-distance matching + entropy
+// coding crush the highly repetitive SoA/delta streams far better than the
+// previous built-in 64 KB LZSS could (it had no entropy stage and could not
+// reference repeats beyond 64 KB, which is most of them on a large terrain).
 // ---------------------------------------------------------------------------
 
-#define DTRT_MIN_MATCH   4u
-#define DTRT_MAX_OFFSET  65535u
-#define DTRT_HASH_BITS   17
-#define DTRT_HASH_SIZE   (1u << DTRT_HASH_BITS)
+// Window (in voxels) hashed as the sub-portion index key. Hashing several
+// leading voxels rather than just the first is essential now that surface-
+// voxelized columns overwhelmingly share the same bottom voxel (the "solid
+// floor" fill): a single-voxel key funnelled almost every pool position into one
+// bucket, so MAX_CANDIDATES was hit immediately and most sub-portion matches
+// were missed. A 4-voxel FNV window fills the whole 2^20 head table and keeps
+// candidate chains short.
+#define DTRT_SUBWIN 4
 
-static uint32_t lz_load32(const uint8_t* p)
+static uint32_t subwin_hash(const uint32_t* keys)
 {
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
-
-static uint32_t lz_hash4(uint32_t x)
-{
-    return (x * 2654435761u) >> (32 - DTRT_HASH_BITS);
-}
-
-// Compresses src into a newly allocated buffer. Returns the buffer (caller
-// frees) and writes its length to *out_len, or NULL on allocation failure.
-static uint8_t* lz_compress(const uint8_t* src, size_t srclen, size_t* out_len)
-{
-    dtrt_buf out;
-    buf_init(&out);
-
-    int32_t* head = (int32_t*)malloc(DTRT_HASH_SIZE * sizeof(int32_t));
-    if (!head)
-        return NULL;
-    for (uint32_t i = 0; i < DTRT_HASH_SIZE; i++)
-        head[i] = -1;
-
-    size_t i = 0;
-    while (i < srclen)
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < DTRT_SUBWIN; i++)
     {
-        size_t ctrl_idx = out.size;     // reserve room for the flag byte
-        buf_u8(&out, 0);
-        uint8_t ctrl = 0;
-
-        for (int bit = 0; bit < 8 && i < srclen; bit++)
-        {
-            int matched = 0;
-
-            if (i + DTRT_MIN_MATCH <= srclen)
-            {
-                uint32_t cur = lz_load32(src + i);
-                uint32_t h = lz_hash4(cur);
-                int32_t cand = head[h];
-                head[h] = (int32_t)i;
-
-                if (cand >= 0 && (i - (size_t)cand) <= DTRT_MAX_OFFSET &&
-                    lz_load32(src + cand) == cur)
-                {
-                    size_t len = 4;
-                    while (i + len < srclen && src[(size_t)cand + len] == src[i + len])
-                        len++;
-
-                    uint32_t offset = (uint32_t)(i - (size_t)cand);
-                    buf_u8(&out, (uint8_t)(offset & 0xFF));
-                    buf_u8(&out, (uint8_t)(offset >> 8));
-
-                    size_t l = len - DTRT_MIN_MATCH;
-                    while (l >= 255) { buf_u8(&out, 255); l -= 255; }
-                    buf_u8(&out, (uint8_t)l);
-
-                    // index the bytes covered by the match for future matches
-                    for (size_t k = 1; k < len && i + k + DTRT_MIN_MATCH <= srclen; k++)
-                        head[lz_hash4(lz_load32(src + i + k))] = (int32_t)(i + k);
-
-                    i += len;
-                    matched = 1;
-                }
-            }
-
-            if (!matched)
-            {
-                ctrl |= (uint8_t)(1u << bit);   // literal flag
-                buf_u8(&out, src[i]);
-                i++;
-            }
-        }
-
-        out.data[ctrl_idx] = ctrl;
+        h ^= keys[i];
+        h *= 16777619u;
     }
-
-    free(head);
-
-    if (out.oom)
-    {
-        buf_free(&out);
-        return NULL;
-    }
-    *out_len = out.size;
-    return out.data;        // ownership transferred to caller
-}
-
-// Decompresses exactly outlen bytes into dst. Returns 0 on success, -1 if the
-// stream is malformed / truncated.
-static int lz_decompress(const uint8_t* src, size_t srclen, uint8_t* dst, size_t outlen)
-{
-    size_t ip = 0;
-    size_t op = 0;
-
-    while (op < outlen)
-    {
-        if (ip >= srclen)
-            return -1;
-        uint8_t ctrl = src[ip++];
-
-        for (int bit = 0; bit < 8 && op < outlen; bit++)
-        {
-            if (ctrl & (1u << bit))
-            {
-                if (ip >= srclen)
-                    return -1;
-                dst[op++] = src[ip++];
-            }
-            else
-            {
-                if (ip + 2 > srclen)
-                    return -1;
-                uint32_t offset = (uint32_t)src[ip] | ((uint32_t)src[ip + 1] << 8);
-                ip += 2;
-
-                size_t len = DTRT_MIN_MATCH;
-                for (;;)
-                {
-                    if (ip >= srclen)
-                        return -1;
-                    uint8_t e = src[ip++];
-                    len += e;
-                    if (e != 255)
-                        break;
-                }
-
-                if (offset == 0 || offset > op || op + len > outlen)
-                    return -1;
-
-                size_t from = op - offset;
-                for (size_t k = 0; k < len; k++)        // byte copy: overlap-safe (RLE)
-                    dst[op + k] = dst[from + k];
-                op += len;
-            }
-        }
-    }
-    return 0;
+    return h;
 }
 
 // ---------------------------------------------------------------------------
@@ -507,9 +398,9 @@ static int build_pool(dtrt_dedup* d,
         const uint32_t* pool_keys = (const uint32_t*)pool.data;
 
         int found = -1;
-        if (nb <= pool_voxels)
+        if (nb >= DTRT_SUBWIN && nb <= pool_voxels)
         {
-            uint32_t h = lz_hash4(seq_keys[0]) & idx.head_mask;
+            uint32_t h = subwin_hash(seq_keys) & idx.head_mask;
             int32_t pos = idx.head[h];
             uint32_t tries = 0;
             while (pos >= 0 && tries < MAX_CANDIDATES)
@@ -544,9 +435,12 @@ static int build_pool(dtrt_dedup* d,
             return -1;
         }
         const uint32_t* keys = (const uint32_t*)pool.data;
-        for (uint32_t p = pool_voxels; p < new_count; p++)
+        // Index every position whose DTRT_SUBWIN-voxel window is fully in-pool.
+        // (Positions in the last DTRT_SUBWIN-1 of the pool are left unindexed;
+        // missing them only costs a little reuse, never correctness.)
+        for (uint32_t p = pool_voxels; p + DTRT_SUBWIN <= new_count; p++)
         {
-            uint32_t h = lz_hash4(keys[p]) & idx.head_mask;
+            uint32_t h = subwin_hash(keys + p) & idx.head_mask;
             idx.next[p] = idx.head[h];
             idx.head[h] = (int32_t)p;
         }
@@ -678,6 +572,24 @@ static void merge_emit_run(dtrt_buf* out, DTR_ColorRGBA8862 color, int32_t len)
     }
 }
 
+// Coverage-weighted average colour at a single Z of the merge accumulators,
+// quantized to the on-disk RGBA8862. Salient sources win outright if any (their
+// colour is averaged among salient-only), else plain weighted mean. This is the
+// per-Z building block used to RLE opaque runs by colour (see merge_4_columns).
+static DTR_ColorRGBA8862 mip_color_at(const dtrt_merge_scratch* s, int32_t k)
+{
+    const uint32_t den = s->swsum[k] ? s->swsum[k] : (s->wsum[k] ? s->wsum[k] : 1u);
+    const uint32_t cr = s->swsum[k] ? s->swr[k] : s->wr[k];
+    const uint32_t cg = s->swsum[k] ? s->swg[k] : s->wg[k];
+    const uint32_t cb = s->swsum[k] ? s->swb[k] : s->wb[k];
+    DTR_ColorRGBA8888 avg;
+    avg.r = (uint8_t)(cr / den);
+    avg.g = (uint8_t)(cg / den);
+    avg.b = (uint8_t)(cb / den);
+    avg.a = 255;
+    return dtr_color_rgba8888_to_rgba8862(avg);
+}
+
 // Merges up to nsrc source columns into one. On success writes the merged column
 // (malloc'd, ownership transferred) to *out_vox / *out_nb / *out_ho; an empty
 // result yields *out_vox = NULL, *out_nb = 0. Returns 0 on success, -1 on OOM.
@@ -785,12 +697,12 @@ static int merge_4_columns(const DTR_TerrainVoxel* const* src_vox,
     if (first < 0)
         return 0;                       // nothing opaque -> empty merged column
 
-    // 4. RLE the [first, last] profile into voxels, splitting ONLY on opacity
-    //    (opaque vs air), not on color: each opaque run becomes a single voxel whose
-    //    color is the coverage-weighted average over the whole run. Splitting on
-    //    color instead would fragment a merged column into many thin voxels (the
-    //    averaged colors differ slightly per Z, and the effect compounds across mip
-    //    levels), which then blows max_draw_commands_per_ray in the renderer.
+    // 4. RLE the [first, last] profile into voxels. Air runs split on opacity; each
+    //    OPAQUE region is sub-RLE'd by its per-Z quantized (RGBA8862) color, so
+    //    vertical color bands (e.g. textured walls from the surface voxelizer)
+    //    survive the 2x2 downsample instead of being averaged into one flat color.
+    //    Quantizing to the on-disk 8862 bounds fragmentation: adjacent Z whose
+    //    averaged colors quantize identically still merge into one voxel.
     s->vox.size = 0;                    // reset (keep capacity)
     const DTR_ColorRGBA8888 air8888 = { 0 };
     const DTR_ColorRGBA8862 air = dtr_color_rgba8888_to_rgba8862(air8888);  // a == 0
@@ -798,40 +710,29 @@ static int merge_4_columns(const DTR_TerrainVoxel* const* src_vox,
     int32_t k = first;
     while (k <= last)
     {
-        const int opaque = DTRT_MERGE_OPAQUE(k);
-        const int32_t run_start = k;
-        uint64_t run_wr = 0, run_wg = 0, run_wb = 0, run_wsum = 0;       // all present
-        uint64_t run_swr = 0, run_swg = 0, run_swb = 0, run_swsum = 0;   // salient only
-        while (k <= last && (DTRT_MERGE_OPAQUE(k) ? 1 : 0) == opaque)
+        if (!DTRT_MERGE_OPAQUE(k))
         {
-            if (opaque)
-            {
-                run_wr += s->wr[k]; run_wg += s->wg[k]; run_wb += s->wb[k]; run_wsum += s->wsum[k];
-                run_swr += s->swr[k]; run_swg += s->swg[k]; run_swb += s->swb[k]; run_swsum += s->swsum[k];
-            }
+            const int32_t run_start = k;
+            while (k <= last && !DTRT_MERGE_OPAQUE(k))
+                k++;
+            merge_emit_run(&s->vox, air, k - run_start);
+            continue;
+        }
+
+        // opaque region: one voxel per maximal run of equal quantized color
+        const DTR_ColorRGBA8862 run_color = mip_color_at(s, k);
+        const int32_t run_start = k;
+        k++;
+        while (k <= last && DTRT_MERGE_OPAQUE(k))
+        {
+            const DTR_ColorRGBA8862 c = mip_color_at(s, k);
+            if (c.rgba[0] != run_color.rgba[0] ||
+                c.rgba[1] != run_color.rgba[1] ||
+                c.rgba[2] != run_color.rgba[2])
+                break;
             k++;
         }
-        const int32_t run_len = k - run_start;
-        if (opaque)
-        {
-            // If a salient source contributed anywhere in this run, its color wins
-            // outright (averaged among salient only) so vivid landmarks stay vivid no
-            // matter how many dull neighbours surround them; otherwise plain weighted mean.
-            const uint64_t den = run_swsum ? run_swsum : run_wsum;
-            const uint64_t cr = run_swsum ? run_swr : run_wr;
-            const uint64_t cg = run_swsum ? run_swg : run_wg;
-            const uint64_t cb = run_swsum ? run_swb : run_wb;
-            DTR_ColorRGBA8888 avg;
-            avg.r = (uint8_t)(cr / den);
-            avg.g = (uint8_t)(cg / den);
-            avg.b = (uint8_t)(cb / den);
-            avg.a = 255;
-            merge_emit_run(&s->vox, dtr_color_rgba8888_to_rgba8862(avg), run_len);
-        }
-        else
-        {
-            merge_emit_run(&s->vox, air, run_len);
-        }
+        merge_emit_run(&s->vox, run_color, k - run_start);
     }
 
     #undef DTRT_MERGE_OPAQUE
@@ -1060,13 +961,29 @@ dtrt_result dtrt_save(const dtrt_terrain* t, const char* path)
         return DTRT_ERR_OOM;
     }
 
-    // 4. Compress the payload.
-    size_t comp_len = 0;
-    uint8_t* comp = lz_compress(payload.data, payload.size, &comp_len);
-    size_t uncompressed_size = payload.size;
-    buf_free(&payload);
-    if (!comp)
+    // 4. Compress the payload with zstd (long-distance matching + large window).
+    const size_t uncompressed_size = payload.size;
+    const size_t comp_bound = ZSTD_compressBound(payload.size);
+    uint8_t* comp = (uint8_t*)malloc(comp_bound ? comp_bound : 1u);
+    ZSTD_CCtx* cctx = ZSTD_createCCtx();
+    if (!comp || !cctx)
+    {
+        free(comp);
+        ZSTD_freeCCtx(cctx);
+        buf_free(&payload);
         return DTRT_ERR_OOM;
+    }
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, DTRT_ZSTD_LEVEL);
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_enableLongDistanceMatching, 1);
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, DTRT_ZSTD_WINDOW_LOG);
+    const size_t comp_len = ZSTD_compress2(cctx, comp, comp_bound, payload.data, payload.size);
+    ZSTD_freeCCtx(cctx);
+    buf_free(&payload);
+    if (ZSTD_isError(comp_len))
+    {
+        free(comp);
+        return DTRT_ERR_OOM;
+    }
 
     // 5. Write the file.
     FILE* f = fopen(path, "wb");
@@ -1153,7 +1070,10 @@ dtrt_result dtrt_load(const char* path, DTR_TerrainMapVoxel* out_map)
     }
     fclose(f);
 
-    if (lz_decompress(comp, compressed_size, payload, uncompressed_size) != 0)
+    // zstd was encoded with windowLog == DTRT_ZSTD_WINDOW_LOG (27), which is the
+    // default decoder window limit, so no ZSTD_d_windowLogMax bump is needed.
+    const size_t dec = ZSTD_decompress(payload, uncompressed_size, comp, compressed_size);
+    if (ZSTD_isError(dec) || dec != uncompressed_size)
     {
         free(comp); free(payload);
         return DTRT_ERR_CORRUPT;

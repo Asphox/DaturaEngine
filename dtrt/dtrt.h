@@ -14,15 +14,16 @@
 //      slice of the shared voxel pool. height_offset is stored per-column, so
 //      columns with the same shape at different elevations also share data.
 //   2. The serialized payload (map header + columns + voxel pool) is laid out
-//      stream-by-stream (SoA), delta-coded where it helps, then packed with a
-//      lightweight built-in LZ codec.
+//      stream-by-stream (SoA), delta-coded where it helps, then packed with
+//      zstd (long-distance matching + a large window), which exploits the long,
+//      low-entropy runs that repeat across the whole map.
 //
 // File layout:
 //   'D' 'T' 'R' 'T'                      (4 byte magic)
 //   uint32  version                      (DTRT_VERSION)
 //   uint32  payload_uncompressed_size
 //   uint32  payload_compressed_size
-//   uint8   payload[payload_compressed_size]   (LZ-compressed SoA payload)
+//   uint8   payload[payload_compressed_size]   (zstd-compressed SoA payload)
 
 #ifndef DTRT_H
 #define DTRT_H
@@ -45,7 +46,9 @@ extern "C" {
 #  define DTRT_API
 #endif
 
-#define DTRT_VERSION 2u
+// v3: payload compressed with zstd (was a built-in LZSS in v2). The SoA payload
+// layout is otherwise unchanged from v2.
+#define DTRT_VERSION 3u
 
 /**
 * @brief Result codes returned by the dtrt API.

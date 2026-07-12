@@ -15,6 +15,66 @@
 
 static int s_debug_max_nb_draw_command = 0;
 
+#ifdef DTR_MEASURE_HFUSION
+#include <vector>
+#include <unordered_set>
+
+// -- Mesure (debug) : potentiel de fusion horizontale des draw commands. --
+// Parcourt le buffer de draw commands terminé et compte les spans FILLED_RECT
+// qui possèdent, dans la colonne immédiatement à gauche, un span identique
+// (bot, top, color). Chacun de ces spans serait éliminé par une coalescence
+// horizontale (fusionné dans le rect voisin, élargi), donc :
+//     réduction possible (%) = mergeable / total * 100
+// Mesure pure : ne modifie pas le buffer. Robuste à l'ordre des tâches (on
+// range par cmd.filled_rect.left). Inclut les spans de sprites (peu nombreux)
+// faute de tag distinguant terrain et billboards.
+static double measure_hfusion_reduction(DTR_GraphicalContext& gc,
+                                        std::size_t& out_total,
+                                        std::size_t& out_mergeable)
+{
+    DTR_DrawCommand* draw_command = dtr_graphical_context_get_draw_command_buffer(&gc);
+    uint16_t width_resolution, height_resolution;
+    dtr_graphical_context_get_render_resolution(&gc, &width_resolution, &height_resolution);
+
+    // Range chaque FILLED_RECT dans sa colonne, encodé en clé (color|bot|top).
+    std::vector<std::vector<uint64_t>> per_col(width_resolution);
+    std::size_t total = 0;
+
+    for (std::size_t i = 0; draw_command[i].type != DTR_DCT_END; )
+    {
+        const DTR_DrawCommand& cmd = draw_command[i];
+        if (cmd.type == DTR_DCT_JUMP) { i += cmd.jump.value; continue; }
+        if (cmd.type == DTR_DCT_FILLED_RECT)
+        {
+            const uint64_t key =
+                  ((uint64_t)cmd.filled_rect.color.rgba << 32)
+                | ((uint64_t)(uint16_t)cmd.filled_rect.bot << 16)
+                |  (uint64_t)(uint16_t)cmd.filled_rect.top;
+            const int col = cmd.filled_rect.left;
+            if (col >= 0 && col < (int)width_resolution)
+                per_col[(std::size_t)col].push_back(key);
+            total++;
+        }
+        i++;
+    }
+
+    // Un span de la colonne c est fusionnable si la colonne c-1 contient la
+    // même clé (spans adjacents identiques -> un seul rect élargi).
+    std::size_t mergeable = 0;
+    std::unordered_set<uint64_t> left_keys;
+    for (std::size_t c = 1; c < (std::size_t)width_resolution; c++)
+    {
+        left_keys.clear();
+        left_keys.insert(per_col[c - 1].begin(), per_col[c - 1].end());
+        for (uint64_t key : per_col[c])
+            if (left_keys.count(key)) mergeable++;
+    }
+
+    out_total = total;
+    out_mergeable = mergeable;
+    return total ? (100.0 * (double)mergeable / (double)total) : 0.0;
+}
+#endif // DTR_MEASURE_HFUSION
 
 void VTC2SFML(DTR_GraphicalContext& gc, sf::VertexArray& v, std::size_t& nb_draw_command)
 {
@@ -449,17 +509,16 @@ int main(int argc, char** argv)
     // exclusivement depuis map.dtrt (generee via l'argument --generate_map).
     DTR_TerrainMapVoxel terrain_map = {};
     {
-        const dtrt_result load_result = dtrt_load("map4.dtrt", &terrain_map);
+        const dtrt_result load_result = dtrt_load("dust2.dtrt", &terrain_map);
         if (load_result != DTRT_OK)
         {
-            std::cerr << "Impossible de charger map.dtrt (code " << (int)load_result
+            std::cerr << "Impossible de charger dust2.dtrt (code " << (int)load_result
                       << "). Lance d'abord l'executable avec --generate_map." << std::endl;
             return -1;
         }
     }
     sf::VertexArray v(sf::PrimitiveType::TriangleStrip);
     int num_test = 1;
-    std::size_t frame_count = 0;
 
     float offset_plateforme = 0.0f;
 
@@ -492,9 +551,6 @@ int main(int argc, char** argv)
     camera->lod_force = 0;
     camera->aspect_ratio = (float)render_width / (float)render_height;
 
-	constexpr size_t frame_time_sample_count = 120;
-	float mean_frame_time[frame_time_sample_count] = { 0.0f };
-
     intptr_t current_worker_count = std::thread::hardware_concurrency();
     //intptr_t current_worker_count = 1;
     dtr_engine_set_option(engine, DTR_ENGINE_OPTION_TERRAIN_RENDERER_WORKER_COUNT, (void*)current_worker_count);
@@ -512,6 +568,10 @@ int main(int argc, char** argv)
 
     while (window.isOpen())
     {
+        // Début de la frame complète : on englobe TOUT le travail de l'itération
+        // (moteur + SFML : VTC2SFML + window.draw + window.display).
+        const auto time_frame_start{ std::chrono::high_resolution_clock::now() };
+
 		dtr_engine_poll_tasks(engine);
 		dtr_graphical_context_clear(graphical_context);
 
@@ -617,7 +677,7 @@ int main(int argc, char** argv)
             const uint32_t pos_z_i = (uint32_t)pos_z;
             uint32_t index_voxel = renderer_params.terrain_map->columns[pos_x_i + pos_z_i * heightmap_width_i].index_start_voxel;
             const float offset_height = renderer_params.terrain_map->columns[pos_x_i + pos_z_i * heightmap_width_i].height_offset;
-            camera->y = fmaxf(renderer_params.terrain_map->voxel_pool[index_voxel].height + 20.0f + offset_height, camera->y);
+            //camera->y = fmaxf(renderer_params.terrain_map->voxel_pool[index_voxel].height + 20.0f + offset_height, camera->y);
 
             graphical_pipeline->terrain_renderer(&renderer_params);
         }
@@ -642,23 +702,30 @@ int main(int argc, char** argv)
 
         const auto time_end_renderer{ std::chrono::high_resolution_clock::now() };
         const std::chrono::duration<double> rendering_time{ time_end_renderer - time_start_renderer };
-        mean_frame_time[frame_count % frame_time_sample_count] = std::chrono::duration_cast<std::chrono::microseconds>(rendering_time).count();
-		float mean_time = 0.0f;
-		for (std::size_t i = 0; i < frame_time_sample_count; i++)
-			mean_time += mean_frame_time[i];
-		mean_time /= static_cast<float>(frame_time_sample_count);
-        frame_count++;
-        std::cout << "frame render time : " << std::chrono::duration_cast<std::chrono::microseconds>(rendering_time).count() << " us" << " | " << frame_count << " | " << mean_time;
-        std::size_t nb_draw_commands = 0;
-        
 
+        std::size_t nb_draw_commands = 0;
         VTC2SFML(*graphical_context, v, nb_draw_commands);
         //ZBUFFERDRAW(camera, zbuffer.data(), v);
         window.draw(v);
-       
-        std::cout << " | " << "vertices: " << v.getVertexCount() << "| draw cmds: " << nb_draw_commands << std::endl;
-
         window.display();
+
+        // Temps complet de la frame : tout le travail de l'itération, SFML
+        // (VTC2SFML + window.draw + window.display) compris.
+        const auto time_end_frame{ std::chrono::high_resolution_clock::now() };
+        const std::chrono::duration<double> complete_frame_time{ time_end_frame - time_frame_start };
+
+        std::cout << "engine : " << std::chrono::duration_cast<std::chrono::microseconds>(rendering_time).count() << " us"
+                  << " | frame (SFML incl.) : " << std::chrono::duration_cast<std::chrono::microseconds>(complete_frame_time).count() << " us"
+                  << " | vertices: " << v.getVertexCount()
+                  << " | draw cmds: " << nb_draw_commands;
+#ifdef DTR_MEASURE_HFUSION
+        {
+            std::size_t hf_total = 0, hf_mergeable = 0;
+            const double hf_pct = measure_hfusion_reduction(*graphical_context, hf_total, hf_mergeable);
+            std::cout << " | h-fusion possible: -" << hf_pct << "% (" << hf_mergeable << "/" << hf_total << ")";
+        }
+#endif
+        std::cout << std::endl;
 
     }
 
