@@ -930,14 +930,28 @@ dtrt_result dtrt_save(const dtrt_terrain* t, const char* path)
     for (uint8_t L = 0; L < mip_level_count; L++)
     {
         const dtrt_level* lv = &levels[L];
-        // index_start_voxel: delta-coded per level (reset prev to 0 at each level)
+        // index_start_voxel: delta-coded per level (reset prev to 0 at each level).
+        // Empty columns (NO_SEQ) emit a 0 delta and DO NOT advance prev_off: their
+        // offset is never read (nb_voxels == 0), and keeping prev_off intact means
+        //   - runs of empty columns become runs of 0 (zstd crushes them), and
+        //   - the next occupied column deltas against the previous OCCUPIED column
+        //     (a small value) instead of restarting from an absolute offset.
+        // The loader is unchanged: `off += delta` reconstructs an unused offset for
+        // empties, so this needs no format/version change.
         uint32_t prev_off = 0;
         for (uint32_t c = 0; c < lv->num_columns; c++)
         {
             uint32_t id = col_distinct[base + c];
-            uint32_t off = (id == NO_SEQ) ? 0u : dedup.distinct[id].offset;
-            buf_u32(&payload, off - prev_off);
-            prev_off = off;
+            if (id == NO_SEQ)
+            {
+                buf_u32(&payload, 0u);
+            }
+            else
+            {
+                const uint32_t off = dedup.distinct[id].offset;
+                buf_u32(&payload, off - prev_off);
+                prev_off = off;
+            }
         }
         // nb_voxels: raw (small, often constant -> compresses to runs)
         for (uint32_t c = 0; c < lv->num_columns; c++)
