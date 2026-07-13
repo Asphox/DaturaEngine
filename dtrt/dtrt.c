@@ -679,10 +679,18 @@ static int merge_4_columns(const DTR_TerrainVoxel* const* src_vox,
         }
     }
 
-    const uint8_t majority = (uint8_t)((nsrc + 1) / 2);     // 2 for nsrc == 4
-    // A Z is opaque if a majority of sources cover it OR a salient source does (so
-    // vivid thin features keep their full height instead of being voted away).
-    #define DTRT_MERGE_OPAQUE(k) (s->cnt[(k)] >= majority || s->sal[(k)] != 0)
+    // A Z is opaque if ANY source covers it (occupancy union), not a majority vote.
+    // Majority voting erodes thin/minority-coverage features: a diagonal wall crosses
+    // only 1-2 of the 4 cells of a 2x2 block, and if its colour is not salient (grey
+    // concrete walls) it falls below both the majority (>=2) and the saliency net and
+    // gets voted to AIR -> see-through black holes in the merged column. Worse, the
+    // merge is recursive, so the erosion compounds at higher mip levels. Union is the
+    // physically correct downsample of occupancy ("is there matter in this coarse
+    // cell?") and is monotonic up the pyramid, so walls survive every level; the cost
+    // is that a distant thin feature reads ~1 screen column wide (which is correct for
+    // a LOD) and air gaps present in only some sub-cells get filled. sal/swsum are
+    // still used for the colour choice in mip_color_at.
+    #define DTRT_MERGE_OPAQUE(k) (s->cnt[(k)] != 0)
 
     // 3. First / last opaque Z.
     int32_t first = -1, last = -1;
