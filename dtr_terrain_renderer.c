@@ -24,8 +24,13 @@
 
 typedef struct DTR_ColumnSection
 {
-    uint16_t height_start;
-    uint16_t height_end;
+    // Stored as float (they only ever hold exact integer pixel rows in [0, screen_height]):
+    // the per-(voxel x section) visibility test does fmaxf/fminf against these every
+    // iteration, so keeping them float removes an int->float convert from the hottest
+    // inner loop. Because the values are always exact integers, the integer-space
+    // comparisons in the opaque-update path below stay bit-exact.
+    float height_start;
+    float height_end;
 }DTR_ColumnSection;
 
 typedef struct DTR_TerrainRendererTaskContext
@@ -186,8 +191,8 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
         const float current_ray_max_distance = camera->render_distance / (1 << current_ray_force_vanished);
 
         uint8_t nb_undrawn_sections = 1;
-        undrawn_sections[0].height_start = 0;
-        undrawn_sections[0].height_end = u_screen_height;
+        undrawn_sections[0].height_start = 0.0f;
+        undrawn_sections[0].height_end = screen_height;
 
         //draw_commands_for_transparent_voxel.clear();
 
@@ -384,10 +389,13 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                         {
                             // Update the undrawn sections list. This is the crucial part.
                             // Compare in the SAME integer (pixel) space as the assignments
-                            // below (u_visible_start/u_visible_end). Comparing the floats
+                            // below (u_visible_start/u_visible_end). Comparing the raw floats
                             // here while assigning the rounded ints could collapse one side
                             // of a "middle split" to height_start == height_end, creating
                             // 0px-tall sections that pile up and saturate the array.
+                            // NOTE: height_start/end are float now but only ever hold exact
+                            // integer rows (init + u_visible_* assignments), so comparing the
+                            // uint u_visible_* against them stays an exact integer comparison.
                             const _Bool covers_bottom = u_visible_start <= p_current_undrawn_section->height_start;
                             const _Bool covers_top = u_visible_end >= p_current_undrawn_section->height_end;
                             if (covers_bottom && covers_top) // Case A: The voxel completely covers the section.
