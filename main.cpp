@@ -538,12 +538,18 @@ int main(int argc, char** argv)
     const int max_render_height = 1080;
     const int max_draw_commands_per_ray = max_render_height;
     dtr_graphical_context_set_max_nb_draw_commands(graphical_context, (max_draw_commands_per_ray + 16) * max_render_width);
-    camera->x = 8192/2;     // centre de la map 8192x8192 (max de terrain visible avant le bord)
-    camera->z = 8192/2;
-    camera->y = 800;        // TEMP TEST: haut au-dessus du sol
+    // Spawn en overview : reculé derrière le bord proche, centré latéralement et en
+    // hauteur, pour cadrer TOUTE la carte dès l'ouverture (dérivé de terrain_map, donc
+    // robuste si on change de .dtrt). Le recul en -X (~0.8*largeur) garantit que les
+    // coins proches tiennent dans le FOV horizontal (~72°).
+    const float map_w = (float)terrain_map.width;
+    const float map_h = (float)terrain_map.height;
+    camera->x = -0.8f * map_w;   // en retrait derrière le bord X=0
+    camera->z =  0.5f * map_h;   // centré latéralement (face à +X => vise le centre)
+    camera->y =  0.7f * map_w;   // altitude d'overview
     camera->x_angle = 0.f;
-    camera->z_angle = -0.7f; // TEMP TEST: regard plongeant
-    camera->y_angle = 0.f;
+    camera->z_angle = -1.1f;     // horizon très haut => vue fortement plongeante (quasi top-down)
+    camera->y_angle = 0.f;       // face à +X (vers la carte)
     camera->render_distance = 8000;
     camera->fov = 3.1415f / 2.5f;
     camera->mipmap_aggressiveness = 0.0f;   // TEMP TEST (defaut 1.0) // 0 = off, 1 = neutre, >1 = plus tot
@@ -551,8 +557,8 @@ int main(int argc, char** argv)
     camera->lod_force = 0;
     camera->aspect_ratio = (float)render_width / (float)render_height;
 
-    intptr_t current_worker_count = std::thread::hardware_concurrency();
-    //intptr_t current_worker_count = 1;
+    //intptr_t current_worker_count = std::thread::hardware_concurrency();
+    intptr_t current_worker_count = 1;
     dtr_engine_set_option(engine, DTR_ENGINE_OPTION_TERRAIN_RENDERER_WORKER_COUNT, (void*)current_worker_count);
 
     // --- Contrôles FPS : ZQSD pour se déplacer, souris pour regarder, R/F pour monter/descendre ---
