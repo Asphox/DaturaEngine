@@ -783,6 +783,26 @@ static int merge_4_columns(const DTR_TerrainVoxel* const* src_vox,
 
     #undef DTRT_MERGE_OPAQUE
 
+    // Floor of 2 voxels per merged column: never let the reduction collapse a column
+    // to a single span. Split the lone (opaque) voxel into two stacked halves of the
+    // same color (visually identical; the renderer re-merges same-color neighbours at
+    // draw time, so this costs no extra draw command). Skipped only if the voxel is
+    // height 1 and thus cannot split into two positive-height voxels.
+    if (s->vox.size == sizeof(DTR_TerrainVoxel))
+    {
+        DTR_TerrainVoxel* v0 = (DTR_TerrainVoxel*)s->vox.data;
+        if (v0->height >= 2)
+        {
+            DTR_TerrainVoxel top = *v0;
+            const uint8_t h_top = (uint8_t)(v0->height / 2);
+            v0->height = (uint8_t)(v0->height - h_top);     // bottom keeps the remainder
+            top.height = h_top;                             // top half, same color
+            buf_append(&s->vox, &top, sizeof(top));
+            if (s->vox.oom)
+                return -1;
+        }
+    }
+
     if (s->vox.oom)
         return -1;
 
