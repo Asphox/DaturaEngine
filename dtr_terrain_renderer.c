@@ -5,8 +5,15 @@
 #include "dtr_draw_command.h"
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 #include <emmintrin.h>
 #include <immintrin.h>
+
+#if defined(_MSC_VER)
+#define DTR_THREAD_LOCAL __declspec(thread)
+#else
+#define DTR_THREAD_LOCAL _Thread_local
+#endif
 
 #define DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE 32
 #define DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_VOXEL_DISTANCE (DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE/2)
@@ -132,7 +139,28 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
     const float camera_y_angle_cos = cosf(camera->y_angle);
     const float camera_y_angle_sin = sinf(camera->y_angle);
     const uint16_t zbuffer_16_unorm = (uint16_t)((float)UINT16_MAX / camera->render_distance);
-	DTR_DrawCommand* restrict draw_commands = draw_command_buffer + task_context_param->draw_commands_offset;
+	// Render the whole task into a private scratch buffer (worst-case sized:
+	// nb_rays * per_ray), then at the end claim EXACTLY the emitted count from the
+	// shared draw-command buffer and memcpy it in. Because the entire task lives in
+	// one contiguous scratch, the vertical-merge / horizontal-fusion pointers stay
+	// valid with zero changes, and the shared buffer ends up packed with NO holes
+	// (each task consumes only what it actually used).
+	//
+	// The scratch is thread-local and grown on demand (never freed): a worker runs
+	// tasks sequentially, so reusing it across frames/tasks avoids a malloc+free per
+	// task (the worst case is ~per_ray*width = tens of MB for a single-worker task).
+	// It is written before it is read, so it needs no zeroing.
+	static DTR_THREAD_LOCAL DTR_DrawCommand* tls_scratch = NULL;
+	static DTR_THREAD_LOCAL uint32_t          tls_scratch_cap = 0;   // capacity in commands
+	if (tls_scratch_cap < max_draw_commanbs_task)
+	{
+		DTR_DrawCommand* grown = (DTR_DrawCommand*)realloc(tls_scratch, (size_t)max_draw_commanbs_task * sizeof(DTR_DrawCommand));
+		if (grown == NULL)
+			return;                     // OOM: keep the old scratch, skip this task's rays
+		tls_scratch = grown;
+		tls_scratch_cap = max_draw_commanbs_task;
+	}
+	DTR_DrawCommand* restrict draw_commands = tls_scratch;
 
     // Terrain mipmap LOD: precompute the distance at which each level kicks in.
     // We switch from level L to L+1 once a level-L texel (world width 2^L) projects
@@ -173,10 +201,23 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
     DTR_DrawCommand* p_current_draw_command = draw_commands;
 
 #if DTR_TERRAIN_HFUSION
-    // Per-row horizontal-fusion index (see top of file). Allocated once per task;
-    // a NULL result (OOM) simply disables fusion for this task, rendering falls
-    // back to per-column emission. bot is always in [0, render_height].
-    DTR_HFusionSlot* restrict hidx = (DTR_HFusionSlot*)calloc((size_t)render_height + 1u, sizeof(DTR_HFusionSlot));
+    // Per-row horizontal-fusion index (see top of file). Thread-local + grown on
+    // demand (never freed), same as the scratch above. It MUST be zeroed per task:
+    // a stale {cmd, ray} left from a previous frame could otherwise false-match (the
+    // reused scratch would make the stale pointer resolve into live memory). The
+    // memset costs what the old per-task calloc paid, minus the allocation.
+    // A NULL result (OOM) simply disables fusion for this task. bot is in [0, render_height].
+    const uint32_t hidx_needed = (uint32_t)render_height + 1u;
+    static DTR_THREAD_LOCAL DTR_HFusionSlot* tls_hidx = NULL;
+    static DTR_THREAD_LOCAL uint32_t          tls_hidx_cap = 0;
+    if (tls_hidx_cap < hidx_needed)
+    {
+        DTR_HFusionSlot* grown = (DTR_HFusionSlot*)realloc(tls_hidx, (size_t)hidx_needed * sizeof(DTR_HFusionSlot));
+        if (grown != NULL) { tls_hidx = grown; tls_hidx_cap = hidx_needed; }
+    }
+    DTR_HFusionSlot* restrict hidx = tls_hidx;
+    if (hidx)
+        memset(hidx, 0, (size_t)hidx_needed * sizeof(DTR_HFusionSlot));
 #endif
 
     for (uint16_t i_ray = i_start_ray; i_ray <= i_end_ray; i_ray++)
@@ -546,15 +587,18 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
     }
     
     const uint32_t emitted_draw_commands = (uint32_t)(p_current_draw_command - draw_commands);
-    if (emitted_draw_commands < max_draw_commanbs_task)
+    if (emitted_draw_commands > 0)
     {
-        p_current_draw_command->type = DTR_DCT_JUMP;
-        p_current_draw_command->jump.value = max_draw_commanbs_task - emitted_draw_commands;
+        // Claim exactly what we emitted and copy the scratch in contiguously -> the
+        // shared buffer stays hole-free. If the buffer is full the whole task's spans
+        // are dropped (raise the buffer cap via set_max_nb_draw_commands).
+        uint32_t dst_offset;
+        if (dtr_graphical_context_claim_draw_commands(params->graphical_context, emitted_draw_commands, &dst_offset) == DTR_ESuccess)
+            memcpy(draw_command_buffer + dst_offset, draw_commands, (size_t)emitted_draw_commands * sizeof(DTR_DrawCommand));
     }
 
-#if DTR_TERRAIN_HFUSION
-    free(hidx);
-#endif
+    // draw_commands (tls_scratch) and hidx (tls_hidx) are thread-local and reused
+    // across tasks/frames -> intentionally NOT freed here.
 }
 
 #define MAX_TERRAIN_RENDERER_WORKER_COUNT 256
@@ -588,26 +632,17 @@ void dtr_terrain_renderer(DTR_ParamTerrainRenderer* params)
 		task_context->index_ray_end = (i_task == terrain_renderer_worker_count - 1)
             ? (render_width - 1)
 			: ((i_task + 1) * rays_per_task - 1);
-		size_t nb_rays_in_task = task_context->index_ray_end - task_context->index_ray_start + 1;
-        const DTR_Error status = dtr_graphical_context_claim_draw_commands(params->graphical_context, nb_rays_in_task*params->max_draw_commands_per_ray, &(task_context->draw_commands_offset));
-        if(status != DTR_ESuccess)
-        {
-            continue;
-		}
+		// No pre-claim: each task renders into its own scratch and claims exactly the
+		// commands it emitted at the end (see __internal_dtr_terrain_renderer_task).
 		task->context.address = task_context;
 		task->priority = 0;
 		task->task_function = __internal_dtr_terrain_renderer_task;
 		task->task_finalizer = NULL;
     }
 
+    // Tasks self-claim their exact output at completion, so nothing to reserve here;
+    // just wait for them. The frame's terminating DTR_DCT_END is written by the app
+    // after all pipeline stages (terrain + sprites).
     const DTR_Job job = dtr_engine_execute_tasks(engine, render_terrain_tasks, terrain_renderer_worker_count, DTR_ETP_CurrentThreadAsWorker);
-    uint32_t end_index;
-    const DTR_Error status = dtr_graphical_context_claim_draw_commands(params->graphical_context, 1, &end_index);
-    if (status != DTR_ESuccess)
-    {
-        return;
-    }
-    DTR_DrawCommand* draw_commands = dtr_graphical_context_get_draw_command_buffer(params->graphical_context);
-    draw_commands[end_index].type = DTR_DCT_NOP;
     dtr_engine_wait_for_job(engine, job);
 }

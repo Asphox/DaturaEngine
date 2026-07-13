@@ -1,6 +1,12 @@
 #include "dtr_graphical_context.hpp"
 #include "dtr_engine.hpp"
 
+// Default draw-command buffer capacity when the application does not override it
+// via dtr_graphical_context_set_max_nb_draw_commands. Deliberately NOT tied to the
+// render resolution: the terrain renderer's usage is driven by scene complexity
+// (mipmaps keep it well under this), not by pixel count.
+#define DTR_DEFAULT_MAX_DRAW_COMMANDS 1000000u
+
 DTR_CGraphicalContext::DTR_CGraphicalContext(DTR_CEngine& engine)
 	: m_engine(engine)
 	, m_camera{}
@@ -11,7 +17,7 @@ DTR_CGraphicalContext::DTR_CGraphicalContext(DTR_CEngine& engine)
 	, m_width_render_resolution(0)
 	, m_height_render_resolution(0)
 {
-
+	m_draw_command_buffer.resize(DTR_DEFAULT_MAX_DRAW_COMMANDS);
 }
 
 void DTR_CGraphicalContext::set_render_resolution(uint16_t width, uint16_t height)
@@ -50,11 +56,16 @@ DTR_Error DTR_CGraphicalContext::push_n_draw_commands(uint32_t nb_draw_commands,
 {
 	if (OUT_start_index == nullptr)
 		return DTR_EInvalidParameter;
-	// if there is not enough space, error (for now
-	if (m_draw_command_buffer.size() <= m_next_free_draw_command_index.load() + nb_draw_commands)
+	// Reserve first, validate the returned range second. fetch_add is the single
+	// atomic point, so concurrent claimers each get a disjoint slice and we never
+	// hand out a range that runs past the buffer (which would OOB the caller's copy).
+	// A failed claim still advances the counter -> subsequent claims also fail, which
+	// is fine (all reset by clear() each frame).
+	const uint32_t start = m_next_free_draw_command_index.fetch_add(nb_draw_commands);
+	if ((size_t)start + nb_draw_commands > m_draw_command_buffer.size())
 		return DTR_EOutOfSpace;
 
-	*OUT_start_index = m_next_free_draw_command_index.fetch_add(nb_draw_commands);
+	*OUT_start_index = start;
 	return DTR_ESuccess;
 }
 
