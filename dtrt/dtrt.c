@@ -487,6 +487,16 @@ typedef struct
 // instead of being averaged/voted away. Tune up to keep fewer features.
 #define DTRT_MERGE_SALIENT_SAT 96u
 
+// Per-level color-merge base tolerance (Linf over R/G/B, 0..255). Coarser mip
+// levels fuse adjacent opaque voxels whose colors are merely CLOSE (not just
+// identical after quantization), collapsing tall multi-band columns into fewer
+// voxels -> fewer draw commands for distant views. The tolerance doubles per
+// level (base << (level-1)) and saturates at 255, so very coarse levels merge a
+// whole opaque run into a single voxel. Set to 0 to disable (exact-match only).
+#ifndef DTRT_MIP_COLOR_MERGE_BASE
+#define DTRT_MIP_COLOR_MERGE_BASE 4
+#endif
+
 // Reusable per-call scratch for the merge: Z-indexed accumulators plus a growable
 // voxel buffer, so the per-column merge does not malloc/free on every call.
 // Colors are accumulated SATURATION-WEIGHTED (weight = 1 + saturation) so vivid
@@ -597,6 +607,7 @@ static int merge_4_columns(const DTR_TerrainVoxel* const* src_vox,
                            const uint32_t* src_nb,
                            const int16_t* src_ho,
                            int nsrc,
+                           int mip_level,           // level being produced (1 = finest mip)
                            dtrt_merge_scratch* s,
                            DTR_TerrainVoxel** out_vox,
                            uint32_t* out_nb,
@@ -715,6 +726,18 @@ static int merge_4_columns(const DTR_TerrainVoxel* const* src_vox,
     const DTR_ColorRGBA8888 air8888 = { 0 };
     const DTR_ColorRGBA8862 air = dtr_color_rgba8888_to_rgba8862(air8888);  // a == 0
 
+    // Color-merge tolerance for this level (see DTRT_MIP_COLOR_MERGE_BASE): doubles
+    // per level, saturates at 255. Runs are anchored on their first color, so a run
+    // extends while each color stays within `tol` of the FIRST -> per-voxel error is
+    // bounded by tol (no unbounded drift along a gradient).
+    int tol = 0;
+    if (DTRT_MIP_COLOR_MERGE_BASE > 0 && mip_level > 0)
+    {
+        const int shift = mip_level - 1;
+        tol = (shift >= 8) ? 255 : (DTRT_MIP_COLOR_MERGE_BASE << shift);
+        if (tol > 255) tol = 255;
+    }
+
     int32_t k = first;
     while (k <= last)
     {
@@ -727,17 +750,32 @@ static int merge_4_columns(const DTR_TerrainVoxel* const* src_vox,
             continue;
         }
 
-        // opaque region: one voxel per maximal run of equal quantized color
+        // opaque region: one voxel per maximal run of near-equal color (within tol
+        // of the run's first color; tol == 0 => exact quantized match).
         const DTR_ColorRGBA8862 run_color = mip_color_at(s, k);
+        const DTR_ColorRGBA8888 run8888 = dtr_color_rgba8862_to_rgba8888(run_color);
         const int32_t run_start = k;
         k++;
         while (k <= last && DTRT_MERGE_OPAQUE(k))
         {
             const DTR_ColorRGBA8862 c = mip_color_at(s, k);
-            if (c.rgba[0] != run_color.rgba[0] ||
-                c.rgba[1] != run_color.rgba[1] ||
-                c.rgba[2] != run_color.rgba[2])
-                break;
+            if (tol == 0)
+            {
+                if (c.rgba[0] != run_color.rgba[0] ||
+                    c.rgba[1] != run_color.rgba[1] ||
+                    c.rgba[2] != run_color.rgba[2])
+                    break;
+            }
+            else
+            {
+                const DTR_ColorRGBA8888 c8 = dtr_color_rgba8862_to_rgba8888(c);
+                int dr = (int)c8.r - (int)run8888.r; if (dr < 0) dr = -dr;
+                int dg = (int)c8.g - (int)run8888.g; if (dg < 0) dg = -dg;
+                int db = (int)c8.b - (int)run8888.b; if (db < 0) db = -db;
+                const int dmax = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+                if (dmax > tol)
+                    break;
+            }
             k++;
         }
         merge_emit_run(&s->vox, run_color, k - run_start);
@@ -838,7 +876,7 @@ static int build_mip_levels(const dtrt_terrain* t, dtrt_level* levels, uint8_t* 
                 DTR_TerrainVoxel* mvox = NULL;
                 uint32_t mnb = 0;
                 int16_t mho = 0;
-                if (merge_4_columns(src_vox, src_nb, src_ho, 4, &scratch, &mvox, &mnb, &mho) != 0)
+                if (merge_4_columns(src_vox, src_nb, src_ho, 4, (int)count, &scratch, &mvox, &mnb, &mho) != 0)
                 {
                     count++;
                     merge_scratch_free(&scratch);
