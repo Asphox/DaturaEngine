@@ -13,7 +13,14 @@
 
 #include "voxtrot.hpp"
 
-static int s_debug_max_nb_draw_command = 0;
+// Debug "reveal" : Espace active un mode ralenti qui rejoue la construction de la
+// frame en n'affichant que les N premières draw commands (N croît chaque frame de 0
+// jusqu'au total, puis reboucle). Purement côté rendu (VTC2SFML) : ni le moteur ni le
+// buffer de draw commands ne sont touchés. Ordre = ordre d'émission des commandes
+// (propre/gauche->droite en mono ; entrelacé par tâche en multi).
+static bool s_debug_slowmo = false;
+static int  s_debug_reveal = 0;          // nb de draw commands affichées cette frame
+static int  s_debug_reveal_step = 16;   // commandes ajoutées par frame (H = -, J = +)
 
 #ifdef DTR_MEASURE_HFUSION
 #include <vector>
@@ -76,7 +83,9 @@ static double measure_hfusion_reduction(DTR_GraphicalContext& gc,
 }
 #endif // DTR_MEASURE_HFUSION
 
-void VTC2SFML(DTR_GraphicalContext& gc, sf::VertexArray& v, std::size_t& nb_draw_command)
+// draw_limit : nombre maximum de FILLED_RECT converties (le reste est ignoré). Sert
+// au mode ralenti (révèle la frame progressivement). Par défaut illimité.
+void VTC2SFML(DTR_GraphicalContext& gc, sf::VertexArray& v, std::size_t& nb_draw_command, std::size_t draw_limit = (std::size_t)-1)
 {
 	const DTR_Camera& camera = *dtr_graphical_context_get_camera(&gc);
 	uint16_t* zbuffer = dtr_graphical_context_get_zbuffer(&gc);
@@ -99,6 +108,8 @@ void VTC2SFML(DTR_GraphicalContext& gc, sf::VertexArray& v, std::size_t& nb_draw
         }
         else if (draw_command[indice_draw_command].type == DTR_DrawCommandEType::DTR_DCT_FILLED_RECT)
         {
+            if (nb_draw_command >= draw_limit)
+                break;                              // mode ralenti : on s'arrête au plafond
             const auto& cmd = draw_command[indice_draw_command];
             nb_draw_command++;
 
@@ -509,7 +520,7 @@ int main(int argc, char** argv)
     // exclusivement depuis map.dtrt (generee via l'argument --generate_map).
     DTR_TerrainMapVoxel terrain_map = {};
     {
-        const dtrt_result load_result = dtrt_load("dust2.dtrt", &terrain_map);
+        const dtrt_result load_result = dtrt_load("dust4x.dtrt", &terrain_map);
         if (load_result != DTRT_OK)
         {
             std::cerr << "Impossible de charger dust2.dtrt (code " << (int)load_result
@@ -530,35 +541,34 @@ int main(int argc, char** argv)
 	const int render_width = 1920;
 	const int render_height = 1080;
 	dtr_graphical_context_set_render_resolution(graphical_context, render_width, render_height);
-    // Le buffer de draw commands n'est PAS redimensionné quand on change de résolution à
-    // chaud (touches 1-4). Il faut donc le dimensionner pour la résolution MAXIMALE
-    // atteignable (1920x1080), pas pour la résolution d'init. Une colonne ne peut avoir
-    // plus de spans que de lignes => per_ray max utile = max_render_height.
-    const int max_render_width = 1920;
-    const int max_render_height = 1080;
-    const int max_draw_commands_per_ray = max_render_height;
-    dtr_graphical_context_set_max_nb_draw_commands(graphical_context, (max_draw_commands_per_ray + 16) * max_render_width);
+    // Le buffer de draw commands a une capacité par défaut (1M, cf. DTR_CGraphicalContext)
+    // et n'est PLUS lié à la résolution : chaque tâche terrain ne consomme que ce qu'elle
+    // émet réellement (claim exact + scratch), donc le buffer se remplit sans trous. On
+    // pourrait le surdimensionner via dtr_graphical_context_set_max_nb_draw_commands si un
+    // jour le terrain dépassait 1M de spans. max_draw_commands_per_ray reste le plafond de
+    // spans par colonne (borne une colonne, dimensionne le scratch de tâche).
+    const int max_draw_commands_per_ray = 1080;
     // Spawn en overview : reculé derrière le bord proche, centré latéralement et en
     // hauteur, pour cadrer TOUTE la carte dès l'ouverture (dérivé de terrain_map, donc
     // robuste si on change de .dtrt). Le recul en -X (~0.8*largeur) garantit que les
     // coins proches tiennent dans le FOV horizontal (~72°).
     const float map_w = (float)terrain_map.width;
     const float map_h = (float)terrain_map.height;
-    camera->x = -0.8f * map_w;   // en retrait derrière le bord X=0
+    camera->x = -0.4f * map_w;   // en retrait derrière le bord X=0 (plus proche)
     camera->z =  0.5f * map_h;   // centré latéralement (face à +X => vise le centre)
-    camera->y =  0.7f * map_w;   // altitude d'overview
+    camera->y =  0.2f * map_w;   // altitude d'overview (plus bas)
     camera->x_angle = 0.f;
     camera->z_angle = -1.1f;     // horizon très haut => vue fortement plongeante (quasi top-down)
     camera->y_angle = 0.f;       // face à +X (vers la carte)
-    camera->render_distance = 8000;
+    camera->render_distance = 16000;
     camera->fov = 3.1415f / 2.5f;
-    camera->mipmap_aggressiveness = 0.0f;   // TEMP TEST (defaut 1.0) // 0 = off, 1 = neutre, >1 = plus tot
+    camera->mipmap_aggressiveness = 2.0f;   // defaut (= touche 3) : bon compromis // 0 = off, 1 = neutre, >1 = plus tot
     camera->fisheye_factor = 1.0f;
     camera->lod_force = 0;
     camera->aspect_ratio = (float)render_width / (float)render_height;
 
-    //intptr_t current_worker_count = std::thread::hardware_concurrency();
-    intptr_t current_worker_count = 1;
+    intptr_t current_worker_count = std::thread::hardware_concurrency();
+    //intptr_t current_worker_count = 1;
     dtr_engine_set_option(engine, DTR_ENGINE_OPTION_TERRAIN_RENDERER_WORKER_COUNT, (void*)current_worker_count);
 
     // --- Contrôles FPS : ZQSD pour se déplacer, souris pour regarder, R/F pour monter/descendre ---
@@ -600,19 +610,9 @@ int main(int argc, char** argv)
                 case sf::Keyboard::Scan::Num9: camera->fov -= 0.2; break;
                 case sf::Keyboard::Scan::NumpadMultiply: camera->fisheye_factor = 1.0f; break;
                 case sf::Keyboard::Scan::NumpadDivide: camera->fisheye_factor = 0.0f; break;
-                // Agressivité du mipmap terrain (touches AZERTY & é " ' ( - è = scancodes Num1..Num7).
-                // & = 0 (mipmaps désactivés = toujours niveau 0), puis 1..6 : plus la valeur est haute,
-                // plus on bascule tôt vers les niveaux grossiers (perf au loin, moins de détail).
-                case sf::Keyboard::Scan::Num1: camera->mipmap_aggressiveness = 0.0f; break;
-                case sf::Keyboard::Scan::Num2: camera->mipmap_aggressiveness = 1.0f; break;
-                case sf::Keyboard::Scan::Num3: camera->mipmap_aggressiveness = 2.0f; break;
-                case sf::Keyboard::Scan::Num4: camera->mipmap_aggressiveness = 3.0f; break;
-                case sf::Keyboard::Scan::Num5: camera->mipmap_aggressiveness = 4.0f; break;
-                case sf::Keyboard::Scan::Num6: camera->mipmap_aggressiveness = 5.0f; break;
-                case sf::Keyboard::Scan::Num7: camera->mipmap_aggressiveness = 6.0f; break;
-                case sf::Keyboard::Scan::Space: s_debug_max_nb_draw_command = 0; break;
-                case sf::Keyboard::Scan::H: s_debug_max_nb_draw_command--; break;
-                case sf::Keyboard::Scan::J: s_debug_max_nb_draw_command++; break;
+                case sf::Keyboard::Scan::Space: s_debug_slowmo = !s_debug_slowmo; s_debug_reveal = 0; break;
+                case sf::Keyboard::Scan::H: s_debug_reveal_step = (s_debug_reveal_step > 1) ? s_debug_reveal_step / 2 : 1; break; // plus lent
+                case sf::Keyboard::Scan::J: s_debug_reveal_step *= 2; break;                                                     // plus rapide
                 default:
                     break;
                 }
@@ -710,7 +710,17 @@ int main(int argc, char** argv)
         const std::chrono::duration<double> rendering_time{ time_end_renderer - time_start_renderer };
 
         std::size_t nb_draw_commands = 0;
-        VTC2SFML(*graphical_context, v, nb_draw_commands);
+        const std::size_t reveal_limit = s_debug_slowmo ? (std::size_t)s_debug_reveal : (std::size_t)-1;
+        VTC2SFML(*graphical_context, v, nb_draw_commands, reveal_limit);
+        if (s_debug_slowmo)
+        {
+            // nb_draw_commands < reveal => on a atteint la fin (moins de commandes que le
+            // plafond) => la frame est entièrement révélée, on reboucle depuis 0.
+            if (nb_draw_commands < (std::size_t)s_debug_reveal)
+                s_debug_reveal = 0;
+            else
+                s_debug_reveal += s_debug_reveal_step;
+        }
         //ZBUFFERDRAW(camera, zbuffer.data(), v);
         window.draw(v);
         window.display();
