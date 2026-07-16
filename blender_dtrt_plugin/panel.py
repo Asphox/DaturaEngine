@@ -114,8 +114,6 @@ class DTRT_PT_main(Panel):
                     fstat("chunk_pool", "Chunks uniq/cell", "%d / %d" % (
                         s["chunk_unique"], s.get("chunk_cells", 0)))
                     fstat("chunk_reuse", "Chunks reutil.", "%.1f %%" % s.get("chunk_reuse_pct", 0.0))
-                    fstat("chunk_empty", "Chunks vides", "%d  (%d cell.)" % (
-                        s.get("chunk_empty", 0), s.get("chunk_empty_cells", 0)))
 
             # --- warnings ----------------------------------------------
             if res.warnings:

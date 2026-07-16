@@ -341,8 +341,6 @@ class DTRT_OT_generate(_DtrtModalBase, Operator):
                     uniq = cs["unique_chunks"]
                     res.stats["chunk_cells"] = total
                     res.stats["chunk_unique"] = uniq
-                    res.stats["chunk_empty"] = cs["empty_chunks"]
-                    res.stats["chunk_empty_cells"] = cs["empty_cells"]
                     res.stats["chunk_reuse_pct"] = (100.0 * (total - uniq) / total) if total else 0.0
                 except DtrtError:
                     pass
@@ -405,10 +403,6 @@ STAT_DESCRIPTIONS = {
     "chunk_reuse": "Pourcentage de cellules de chunk qui reutilisent un chunk deja present "
                    "(dedup) : (cellules - uniques) / cellules. Plus c'est haut, plus la map "
                    "est repetitive et compacte en RAM.",
-    "chunk_empty": "Chunks entierement vides (toutes colonnes vides) : 'uniques' = combien de "
-                   "chunks distincts sont vides (typiquement 1, le chunk canonique vide) ; "
-                   "'cellules' = combien de positions de la grille pointent dessus (zones hors "
-                   "terrain / trous).",
 }
 
 
