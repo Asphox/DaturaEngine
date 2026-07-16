@@ -384,85 +384,117 @@
 <p>It cuts the grid into <strong>16 by 16 tiles</strong> — <em>chunks</em> — and keeps one shared catalogue of <em>distinct chunks</em>. Each neighbourhood that recurs is stored once, and every place it appears simply points at it. The catalogue of column shapes gains a sibling above it: a catalogue of whole tiles. This matters because the grid needs a reference for every tile, and a world is vast — an 8192 by 8192 map is 67 million cells — so sharing whole tiles is what lets that reference table stay compact enough to hold comfortably in memory, most of it collapsing onto a handful of distinct chunks.</p>
 
 <div class="fig">
-<svg viewBox="0 0 720 620" font-family="monospace" font-size="12">
+<svg viewBox="0 0 720 726" font-family="monospace" font-size="12">
   <defs>
+    <pattern id="gridT" width="9" height="9" patternUnits="userSpaceOnUse">
+      <rect width="9" height="9" fill="none" stroke="#2a323c" stroke-width="0.6"/>
+    </pattern>
     <pattern id="grid16" width="6" height="6" patternUnits="userSpaceOnUse">
       <rect width="6" height="6" fill="none" stroke="#2a323c" stroke-width="0.5"/>
     </pattern>
   </defs>
 
-  <!-- (1) CHUNK HEADER : 4 bytes -->
-  <text x="40" y="24" fill="#c792ea">① CHUNK HEADER — 4 bytes</text>
-  <rect x="40"  y="34" width="30" height="26" fill="#2b2140" stroke="#c792ea"/>
-  <rect x="70"  y="34" width="30" height="26" fill="#2b2140" stroke="#c792ea"/>
-  <rect x="100" y="34" width="30" height="26" fill="#2b2140" stroke="#c792ea"/>
-  <rect x="130" y="34" width="30" height="26" fill="#3a2f1a" stroke="#ffcb6b"/>
-  <text x="85"  y="76" fill="#c792ea" text-anchor="middle" font-size="9">index 3 B</text>
-  <text x="145" y="76" fill="#ffcb6b" text-anchor="middle" font-size="9">base 1 B</text>
-  <text x="185" y="52" fill="#9aa7b4" font-size="11">which chunk in the catalogue, and the height it sits at</text>
-  <text x="44"  y="100" fill="#57c7ff" font-size="15">↓</text>
-  <text x="62"  y="98" fill="#5f6b78" font-size="10">points to</text>
+  <!-- (1) CHUNK TABLE : one header per tile, per level -->
+  <text x="40" y="24" fill="#c792ea">① CHUNK TABLE — W/16 × H/16 chunk headers · z-ordered</text>
+  <rect x="40" y="34" width="72" height="72" fill="url(#gridT)" stroke="#c792ea" stroke-width="1.4"/>
+  <rect x="67" y="61" width="9" height="9" fill="#ffcb6b" stroke="#fff" stroke-width="0.6"/>
+  <text x="128" y="60" fill="#9aa7b4" font-size="11">one header per 16×16 tile of the map</text>
+  <text x="128" y="78" fill="#5f6b78" font-size="10">(a separate table for each zoom level)</text>
+  <text x="44"  y="128" fill="#57c7ff" font-size="15">↓</text>
+  <text x="62"  y="126" fill="#5f6b78" font-size="10">one cell is a</text>
 
-  <!-- (2) CHUNK : one entry in the shared chunk catalogue -->
-  <text x="40" y="128" fill="#57c7ff">② CHUNK — 256 column headers (16 × 16 × 8 B)</text>
-  <rect x="40" y="138" width="96" height="96" fill="url(#grid16)" stroke="#57c7ff" stroke-width="1.4"/>
-  <rect x="76" y="174" width="6" height="6" fill="#ffcb6b" stroke="#fff" stroke-width="0.5"/>
-  <text x="152" y="176" fill="#9aa7b4" font-size="11">itself one entry in a shared catalogue of chunks —</text>
-  <text x="152" y="194" fill="#9aa7b4" font-size="11">identical chunks are stored once; one cell highlighted</text>
-  <text x="44"  y="258" fill="#57c7ff" font-size="15">↓</text>
-  <text x="62"  y="256" fill="#5f6b78" font-size="10">each cell is one</text>
+  <!-- (2) CHUNK HEADER : 4 bytes -->
+  <text x="40" y="152" fill="#c792ea">② CHUNK HEADER — 4 bytes</text>
+  <rect x="40"  y="162" width="30" height="26" fill="#2b2140" stroke="#c792ea"/>
+  <rect x="70"  y="162" width="30" height="26" fill="#2b2140" stroke="#c792ea"/>
+  <rect x="100" y="162" width="30" height="26" fill="#2b2140" stroke="#c792ea"/>
+  <rect x="130" y="162" width="30" height="26" fill="#3a2f1a" stroke="#ffcb6b"/>
+  <text x="85"  y="204" fill="#c792ea" text-anchor="middle" font-size="9">index 3 B</text>
+  <text x="145" y="204" fill="#ffcb6b" text-anchor="middle" font-size="9">base 1 B</text>
+  <text x="185" y="180" fill="#9aa7b4" font-size="11">which chunk in the pool, and the height it sits at</text>
+  <text x="44"  y="228" fill="#57c7ff" font-size="15">↓</text>
+  <text x="62"  y="226" fill="#5f6b78" font-size="10">points to</text>
 
-  <!-- (3) COLUMN HEADER : 8 bytes -->
-  <text x="40" y="286" fill="#8ce99a">③ COLUMN HEADER — 8 bytes</text>
-  <rect x="40"  y="296" width="30" height="26" fill="#16303f" stroke="#57c7ff"/>
-  <rect x="70"  y="296" width="30" height="26" fill="#16303f" stroke="#57c7ff"/>
-  <rect x="100" y="296" width="30" height="26" fill="#16303f" stroke="#57c7ff"/>
-  <rect x="130" y="296" width="30" height="26" fill="#16303f" stroke="#57c7ff"/>
-  <rect x="160" y="296" width="30" height="26" fill="#1c3a24" stroke="#8ce99a"/>
-  <rect x="190" y="296" width="30" height="26" fill="#1c3a24" stroke="#8ce99a"/>
-  <rect x="220" y="296" width="30" height="26" fill="#3a2f1a" stroke="#ffcb6b"/>
-  <rect x="250" y="296" width="30" height="26" fill="#3a2f1a" stroke="#ffcb6b"/>
-  <text x="100" y="338" fill="#57c7ff" text-anchor="middle" font-size="9">place 4 B</text>
-  <text x="190" y="338" fill="#8ce99a" text-anchor="middle" font-size="9">count 2 B</text>
-  <text x="250" y="338" fill="#ffcb6b" text-anchor="middle" font-size="9">alt 2 B</text>
-  <text x="292" y="314" fill="#9aa7b4" font-size="11">where its blocks start, how many, and its height above the chunk base</text>
-  <text x="44"  y="362" fill="#57c7ff" font-size="15">↓</text>
-  <text x="62"  y="360" fill="#5f6b78" font-size="10">points at a run of</text>
+  <!-- (3) CHUNK : one entry in the shared chunk catalogue -->
+  <text x="40" y="252" fill="#57c7ff">③ CHUNK — 256 column headers · 16×16×8 B = 2 KB · z-ordered</text>
+  <rect x="40" y="262" width="96" height="96" fill="url(#grid16)" stroke="#57c7ff" stroke-width="1.4"/>
+  <rect x="76" y="298" width="6" height="6" fill="#ffcb6b" stroke="#fff" stroke-width="0.5"/>
+  <text x="152" y="298" fill="#9aa7b4" font-size="11">one entry in a shared catalogue of chunks —</text>
+  <text x="152" y="316" fill="#9aa7b4" font-size="11">identical chunks stored once; one cell highlighted</text>
+  <text x="44"  y="382" fill="#57c7ff" font-size="15">↓</text>
+  <text x="62"  y="380" fill="#5f6b78" font-size="10">each cell is a</text>
 
-  <!-- (4) COLUMN : a run of N blocks -->
-  <text x="40" y="390" fill="#ffcb6b">④ COLUMN — a run of N blocks in the shared catalogue</text>
+  <!-- (4) COLUMN HEADER : 8 bytes -->
+  <text x="40" y="406" fill="#8ce99a">④ COLUMN HEADER — 8 bytes</text>
+  <rect x="40"  y="416" width="30" height="26" fill="#16303f" stroke="#57c7ff"/>
+  <rect x="70"  y="416" width="30" height="26" fill="#16303f" stroke="#57c7ff"/>
+  <rect x="100" y="416" width="30" height="26" fill="#16303f" stroke="#57c7ff"/>
+  <rect x="130" y="416" width="30" height="26" fill="#16303f" stroke="#57c7ff"/>
+  <rect x="160" y="416" width="30" height="26" fill="#1c3a24" stroke="#8ce99a"/>
+  <rect x="190" y="416" width="30" height="26" fill="#1c3a24" stroke="#8ce99a"/>
+  <rect x="220" y="416" width="30" height="26" fill="#3a2f1a" stroke="#ffcb6b"/>
+  <rect x="250" y="416" width="30" height="26" fill="#3a2f1a" stroke="#ffcb6b"/>
+  <text x="100" y="458" fill="#57c7ff" text-anchor="middle" font-size="9">place 4 B</text>
+  <text x="190" y="458" fill="#8ce99a" text-anchor="middle" font-size="9">count 2 B</text>
+  <text x="250" y="458" fill="#ffcb6b" text-anchor="middle" font-size="9">alt 2 B</text>
+  <text x="292" y="434" fill="#9aa7b4" font-size="11">where its blocks start, how many, and its height above the chunk base</text>
+  <text x="44"  y="482" fill="#57c7ff" font-size="15">↓</text>
+  <text x="62"  y="480" fill="#5f6b78" font-size="10">points at a run of</text>
+
+  <!-- (5) COLUMN : a run of N blocks -->
+  <text x="40" y="506" fill="#ffcb6b">⑤ COLUMN — a run of N blocks in the shared catalogue</text>
   <g stroke="#0f1216" stroke-width="1">
-    <rect x="40"  y="400" width="34" height="30" fill="#2d5a2f"/>
-    <rect x="74"  y="400" width="34" height="30" fill="#305d31"/>
-    <rect x="108" y="400" width="34" height="30" fill="#3a2f1a" stroke="#ffcb6b" stroke-width="1.6"/>
-    <rect x="142" y="400" width="34" height="30" fill="#26364a"/>
-    <rect x="176" y="400" width="34" height="30" fill="#3d2a3d"/>
+    <rect x="40"  y="516" width="34" height="30" fill="#2d5a2f"/>
+    <rect x="74"  y="516" width="34" height="30" fill="#305d31"/>
+    <rect x="108" y="516" width="34" height="30" fill="#3a2f1a" stroke="#ffcb6b" stroke-width="1.6"/>
+    <rect x="142" y="516" width="34" height="30" fill="#26364a"/>
+    <rect x="176" y="516" width="34" height="30" fill="#3d2a3d"/>
   </g>
-  <text x="216" y="420" fill="#5f6b78" font-size="16">…</text>
-  <text x="250" y="418" fill="#9aa7b4" font-size="11">the shared run of blocks — one highlighted</text>
-  <text x="44"  y="458" fill="#57c7ff" font-size="15">↓</text>
-  <text x="62"  y="456" fill="#5f6b78" font-size="10">each block is</text>
+  <text x="216" y="536" fill="#5f6b78" font-size="16">…</text>
+  <text x="250" y="534" fill="#9aa7b4" font-size="11">the shared run of blocks — one highlighted</text>
+  <text x="44"  y="574" fill="#57c7ff" font-size="15">↓</text>
+  <text x="62"  y="572" fill="#5f6b78" font-size="10">each block is</text>
 
-  <!-- (5) BLOCK / VOXEL : 4 bytes -->
-  <text x="40" y="486" fill="#ff8080">⑤ BLOCK (voxel) — 4 bytes</text>
-  <rect x="40"  y="496" width="30" height="26" fill="#3a1a1a" stroke="#ff8080"/><text x="55"  y="513" fill="#ffb0b0" text-anchor="middle" font-size="10">R</text>
-  <rect x="70"  y="496" width="30" height="26" fill="#1c3a24" stroke="#8ce99a"/><text x="85"  y="513" fill="#bfeccb" text-anchor="middle" font-size="10">G</text>
-  <rect x="100" y="496" width="30" height="26" fill="#16303f" stroke="#57c7ff"/><text x="115" y="513" fill="#cfe6f5" text-anchor="middle" font-size="9">B6A2</text>
-  <rect x="130" y="496" width="30" height="26" fill="#2a323c" stroke="#9aa7b4"/><text x="145" y="513" fill="#cdd6df" text-anchor="middle" font-size="10">h</text>
-  <text x="85"  y="540" fill="#9aa7b4" text-anchor="middle" font-size="9">colour 3 B</text>
-  <text x="145" y="540" fill="#9aa7b4" text-anchor="middle" font-size="9">height 1 B</text>
+  <!-- (6) BLOCK / VOXEL : 4 bytes -->
+  <text x="40" y="598" fill="#ff8080">⑥ BLOCK (voxel) — 4 bytes</text>
+  <rect x="40"  y="608" width="30" height="26" fill="#3a1a1a" stroke="#ff8080"/><text x="55"  y="625" fill="#ffb0b0" text-anchor="middle" font-size="10">R</text>
+  <rect x="70"  y="608" width="30" height="26" fill="#1c3a24" stroke="#8ce99a"/><text x="85"  y="625" fill="#bfeccb" text-anchor="middle" font-size="10">G</text>
+  <rect x="100" y="608" width="30" height="26" fill="#16303f" stroke="#57c7ff"/><text x="115" y="625" fill="#cfe6f5" text-anchor="middle" font-size="9">B6A2</text>
+  <rect x="130" y="608" width="30" height="26" fill="#2a323c" stroke="#9aa7b4"/><text x="145" y="625" fill="#cdd6df" text-anchor="middle" font-size="10">h</text>
+  <text x="85"  y="652" fill="#9aa7b4" text-anchor="middle" font-size="9">colour 3 B</text>
+  <text x="145" y="652" fill="#9aa7b4" text-anchor="middle" font-size="9">height 1 B</text>
 
-  <line x1="40" y1="564" x2="700" y2="564" stroke="#2a323c"/>
-  <text x="40" y="586" fill="#5f6b78" font-size="11">Every arrow is an index, not a copy — and it repeats at each level: identical chunks, columns and</text>
-  <text x="40" y="602" fill="#5f6b78" font-size="11">blocks each collapse onto one shared catalogue entry. One square = one byte.</text>
+  <line x1="40" y1="676" x2="700" y2="676" stroke="#2a323c"/>
+  <text x="40" y="698" fill="#5f6b78" font-size="11">Every arrow is an index, not a copy — and it repeats at each level: identical chunks, columns and</text>
+  <text x="40" y="714" fill="#5f6b78" font-size="11">blocks each collapse onto one shared catalogue entry. One square = one byte.</text>
 </svg>
-<div class="cap">The full drill-down, one square per byte: a 4-byte <b>chunk header</b> (index + base) points to a <b>chunk</b> — itself one entry in a shared catalogue of tiles; an 8-byte <b>column header</b> (place + count + altitude) points to a <b>column</b>, a run of blocks; each <b>block</b> is 4 bytes — colour packed as R8 G8 B6 A2, plus height.</div>
+<div class="cap">The full drill-down, one square per byte. A <b>chunk table</b> (W/16 × H/16, z-ordered, one per zoom level) holds a 4-byte <b>chunk header</b> per tile; the header (index + base) points to a <b>chunk</b> — 256 z-ordered column headers, 2 KB, one entry in the shared chunk catalogue; an 8-byte <b>column header</b> (place + count + altitude) points to a <b>column</b>, a run of blocks; each <b>block</b> is 4 bytes — colour packed as R8 G8 B6 A2, plus height.</div>
 </div>
 
 <p>A tile reference is small, <strong>four bytes</strong>: three to name a chunk in the catalogue, and one for a per-tile base height. That last byte earns its keep exactly like a column's altitude does — two identical neighbourhoods sitting at different elevations are still the same chunk, sharing one entry and differing only by that base. Shape and elevation are kept apart at both scales.</p>
-<p>The tiles are written along the same z-order curve as everything else, so a whole 16-wide band of references lands in a couple of cache lines. When the renderer sweeps a ray across the world it stays inside one tile for about sixteen steps before it has to look up the next, so the extra indirection is one table read amortised over an entire crossing.</p>
+<p>Both grids follow the same z-order curve as everything else — the chunk headers across the map, and the 256 column headers inside each chunk — so a whole 16-wide band of references lands in a couple of cache lines. When the renderer sweeps a ray across the world it stays inside one tile for about sixteen steps before it has to look up the next, so the extra indirection is one table read amortised over an entire crossing.</p>
 
 <div class="note">The payoff lands in memory rather than on disk — the compressor (next) already collapses the repeated entries inside the file, so the tiling is what keeps the world compact once it is <em>loaded</em>. It also sets streaming up naturally: a chunk is the obvious unit to pull off disk only when it comes into view.</div>
+
+<h4 id="fmt-limits">The format's hard ceilings</h4>
+<p>Every field is a fixed size, and those sizes set what the format can address. The ceilings sit far above any real terrain, but they are worth spelling out.</p>
+<table>
+  <thead><tr><th>Quantity</th><th>Maximum</th><th>Set by</th></tr></thead>
+  <tbody>
+    <tr><td>Map size, each axis</td><td>8192 (power of two)</td><td>the dimension enum</td></tr>
+    <tr><td>Chunk (tile) size</td><td>16 × 16 columns</td><td>compile-time constant</td></tr>
+    <tr><td>Mip levels</td><td>14 (floored at a 16×16 level)</td><td>pyramid depth / floor</td></tr>
+    <tr><td>Distinct chunks in the pool</td><td>16 777 216  (2²⁴)</td><td>24-bit chunk index</td></tr>
+    <tr><td>Column headers per chunk</td><td>256  (16 × 16)</td><td>chunk size</td></tr>
+    <tr><td>Shared voxel pool (distinct block data)</td><td>4 294 967 296 blocks  (2³²)</td><td>32-bit place (index_start_voxel)</td></tr>
+    <tr><td>Blocks in one column</td><td>65 535  (2¹⁶ − 1)</td><td>16-bit count</td></tr>
+    <tr><td>Column altitude (relative to chunk base)</td><td>−32 768 … 32 767</td><td>16-bit signed offset</td></tr>
+    <tr><td>Chunk base height</td><td>−128 … 127</td><td>8-bit signed base</td></tr>
+    <tr><td>Height of one block</td><td>255 units</td><td>8-bit height</td></tr>
+    <tr><td>Block colour</td><td>R8 G8 B6 A2</td><td>3-byte packed colour</td></tr>
+  </tbody>
+</table>
+<p class="srcnote">Distinct <em>column shapes</em> have no counter of their own; they are bounded by the shared voxel pool, since each is a run inside it. A block reaching the 65 535 ceiling is split across several stacked blocks, so tall columns are never actually blocked by it.</p>
 
 <h3 id="fmt-zstd">Handing the rest to zstd</h3>
 <p>After the catalogue trick, what is left is bookkeeping: for every cell, its three small facts, plus the catalogue itself. This goes to <strong>zstd</strong>, a mainstream compressor, with two deliberate choices.</p>
