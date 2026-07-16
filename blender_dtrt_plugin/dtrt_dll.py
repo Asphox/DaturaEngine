@@ -94,6 +94,17 @@ class DtrtLib:
         l.dtrt_save.restype = ctypes.c_int
         l.dtrt_save.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 
+        # v4+ only: cheap header peek (streaming-decompresses just the payload
+        # header). Guarded so an older DLL without the symbol still loads.
+        if hasattr(l, "dtrt_read_info"):
+            l.dtrt_read_info.restype = ctypes.c_int
+            l.dtrt_read_info.argtypes = [
+                ctypes.c_char_p,
+                ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint8),  ctypes.POINTER(ctypes.c_uint8),
+            ]
+
     # -- high level helpers ---------------------------------------------------
 
     def new_terrain(self, width, height):
@@ -124,6 +135,34 @@ class DtrtLib:
 
     def free_terrain(self, terrain):
         self.lib.dtrt_free_terrain(terrain)
+
+    def read_info(self, path):
+        """Read a v4 .dtrt file's counts without loading the whole terrain.
+
+        Returns dict(width, height, voxel_pool_count, chunk_count,
+        mip_level_count, chunk_dim). Requires a DLL exporting dtrt_read_info
+        (v4+); raises DtrtError otherwise.
+        """
+        if not hasattr(self.lib, "dtrt_read_info"):
+            raise DtrtError("dtrt.dll trop ancienne (pas de dtrt_read_info) : reconstruis-la.")
+        try:
+            raw = path.encode("mbcs")
+        except (LookupError, UnicodeError):
+            raw = path.encode("utf-8")
+        w = ctypes.c_uint32(); h = ctypes.c_uint32()
+        pool = ctypes.c_uint32(); chunks = ctypes.c_uint32()
+        mips = ctypes.c_uint8(); cdim = ctypes.c_uint8()
+        code = self.lib.dtrt_read_info(
+            raw, ctypes.byref(w), ctypes.byref(h),
+            ctypes.byref(pool), ctypes.byref(chunks),
+            ctypes.byref(mips), ctypes.byref(cdim))
+        if code != DTRT_OK:
+            raise DtrtError("dtrt_read_info -> %s" % result_name(code))
+        return {
+            "width": w.value, "height": h.value,
+            "voxel_pool_count": pool.value, "chunk_count": chunks.value,
+            "mip_level_count": mips.value, "chunk_dim": cdim.value,
+        }
 
 
 def read_dtrt_header(path):

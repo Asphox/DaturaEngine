@@ -36,20 +36,30 @@ def _fmt_bytes(n):
     return "%.1f To" % n
 
 
-# Mirrors build_mip_levels() in dtrt.c: number of mip levels and the total column
-# count across all levels for a (w, h) grid. Used to recover the real voxel-pool
-# size from the .dtrt payload size without touching the DLL.
+# Mirrors dtr_terrain_renderer.h: resident cost of the v4 chunked column layout
+# for a (w, h) map with `chunk_count` unique chunks of side `D`. Returns
+# (mip_levels, chunk_table_bytes, chunk_pool_bytes):
+#   - chunk table: 4 bytes per chunk cell, all levels (ceil(dim/D)^2 cells);
+#   - chunk pool : chunk_count * D*D columns * 8 bytes.
 _DTRT_MAX_MIP_LEVELS = 14
 
 
-def _dtrt_mip_layout(w, h):
-    count = 1
-    while count < _DTRT_MAX_MIP_LEVELS and (w >> count) >= 1 and (h >> count) >= 1:
-        count += 1
-    sum_ncol = 0
-    for L in range(count):
-        sum_ncol += (w >> L) * (h >> L)
-    return count, sum_ncol
+def _dtrt_chunk_resident(w, h, chunk_count, D):
+    if D <= 0:
+        D = 16
+    levels = 0
+    table_bytes = 0
+    L = 0
+    while L < _DTRT_MAX_MIP_LEVELS and (w >> L) >= 1 and (h >> L) >= 1:
+        lw = w >> L
+        lh = h >> L
+        cgw = (lw // D) if lw >= D else 1
+        cgh = (lh // D) if lh >= D else 1
+        table_bytes += cgw * cgh * 4
+        levels += 1
+        L += 1
+    chunk_pool_bytes = chunk_count * D * D * 8
+    return levels, table_bytes, chunk_pool_bytes
 
 
 def _tag_redraw(context):
@@ -307,18 +317,23 @@ class DTRT_OT_generate(_DtrtModalBase, Operator):
             res.stats["payload_compressed"] = hdr["compressed_size"]
             res.stats["compress_ratio"] = ratio
 
-            # Real pool size after the DLL's exact + sub-portion + mipmap merge,
-            # recovered from the payload layout: uncompressed = 17 (header) +
-            # 8*sum(columns per mip level) + 4*pool_count.
-            _levels, sum_ncol = _dtrt_mip_layout(res.width, res.height)
-            table_bytes = 8 * sum_ncol
-            pool_bytes = hdr["uncompressed_size"] - 17 - table_bytes
-            if pool_bytes < 0:
-                pool_bytes = 0
-            res.stats["real_pool_bytes"] = pool_bytes
-            res.stats["real_pool_voxels"] = pool_bytes // 4
-            res.stats["real_table_bytes"] = table_bytes
-            res.stats["real_mip_levels"] = _levels
+            # Exact v4 counts from the DLL (chunked layout): the real shared voxel
+            # pool and the RESIDENT column memory (per-level chunk tables + shared
+            # chunk pool). Reported verbatim, no reverse-engineering from file size.
+            pool_bytes = 0
+            try:
+                info = _get_lib(context).read_info(path)
+                D = info["chunk_dim"]
+                levels, table_bytes, chunk_pool_bytes = _dtrt_chunk_resident(
+                    res.width, res.height, info["chunk_count"], D)
+                pool_bytes = info["voxel_pool_count"] * 4
+                res.stats["real_pool_bytes"] = pool_bytes
+                res.stats["real_pool_voxels"] = info["voxel_pool_count"]
+                res.stats["real_chunk_count"] = info["chunk_count"]
+                res.stats["real_table_bytes"] = table_bytes + chunk_pool_bytes
+                res.stats["real_mip_levels"] = levels
+            except DtrtError:
+                pass  # older DLL without dtrt_read_info: skip the exact stats
 
             self.report({'INFO'}, "Genere %s (%s, ratio zstd %.1fx, pool reel %s)" % (
                 os.path.basename(path), _fmt_bytes(hdr["file_size"]), ratio,
@@ -363,11 +378,12 @@ STAT_DESCRIPTIONS = {
     "payload": "Taille du payload avant compression zstd (tous niveaux de mip inclus).",
     "ratio": "Ratio de compression zstd : taille non compressee / taille compressee.",
     "real_pool": "VRAI pool de voxels du fichier genere, apres dedup exact + reutilisation "
-                 "de sous-portions + mipmaps (tous niveaux), calcule depuis la taille du "
-                 "payload. C'est le resultat reel de la deduplication cote DLL (a comparer "
-                 "a l'estimation 'Pool voxels' qui, elle, ne compte que le dedup exact niveau 0).",
-    "real_table": "Taille reelle de la table des colonnes dans le fichier : 8 octets x somme "
-                  "des colonnes de TOUS les niveaux de mip (index 4 + nb 2 + height_offset 2).",
+                 "de sous-portions + mipmaps (tous niveaux). Valeur exacte lue dans l'en-tete "
+                 "v4 par la DLL (a comparer a l'estimation 'Pool voxels' qui ne compte que le "
+                 "dedup exact niveau 0).",
+    "real_table": "Memoire RESIDENTE de la table des colonnes (format v4 chunke) : tables de "
+                  "chunks par niveau (4 o/cellule) + pool de chunks deduplique "
+                  "(chunk_count x 16x16 colonnes x 8 o). C'est ce que le moteur garde en RAM.",
 }
 
 

@@ -1529,3 +1529,55 @@ void dtrt_free_loaded_map(DTR_TerrainMapVoxel* map)
     map->voxel_pool = NULL;
     map->mip_level_count = 0;
 }
+
+dtrt_result dtrt_read_info(const char* path,
+                           uint32_t* out_width, uint32_t* out_height,
+                           uint32_t* out_voxel_pool_count, uint32_t* out_chunk_count,
+                           uint8_t* out_mip_level_count, uint8_t* out_chunk_dim)
+{
+    if (!path)
+        return DTRT_ERR_INVALID_ARG;
+
+    FILE* f = fopen(path, "rb");
+    if (!f)
+        return DTRT_ERR_IO;
+
+    uint8_t fh[16];
+    if (fread(fh, 1, 16, f) != 16) { fclose(f); return DTRT_ERR_CORRUPT; }
+    if (memcmp(fh, "DTRT", 4) != 0) { fclose(f); return DTRT_ERR_BAD_MAGIC; }
+    if (rd_u32(fh + 4) != DTRT_VERSION) { fclose(f); return DTRT_ERR_BAD_VERSION; }
+    const uint32_t usize = rd_u32(fh + 8);
+    const uint32_t csize = rd_u32(fh + 12);
+    if (usize < 18u) { fclose(f); return DTRT_ERR_CORRUPT; }
+
+    uint8_t* comp = (uint8_t*)malloc(csize ? csize : 1u);
+    if (!comp) { fclose(f); return DTRT_ERR_OOM; }
+    if (fread(comp, 1, csize, f) != csize) { free(comp); fclose(f); return DTRT_ERR_CORRUPT; }
+    fclose(f);
+
+    // Streaming-decompress only the 18-byte payload header (cheap on big files).
+    uint8_t hdr[18];
+    ZSTD_DStream* ds = ZSTD_createDStream();
+    if (!ds) { free(comp); return DTRT_ERR_OOM; }
+    ZSTD_inBuffer in = { comp, csize, 0 };
+    ZSTD_outBuffer out = { hdr, sizeof(hdr), 0 };
+    dtrt_result result;
+    size_t r;
+    do {
+        r = ZSTD_decompressStream(ds, &out, &in);
+        if (ZSTD_isError(r)) { ZSTD_freeDStream(ds); free(comp); return DTRT_ERR_CORRUPT; }
+    } while (out.pos < sizeof(hdr) && r != 0 && in.pos < in.size);
+    result = (out.pos >= sizeof(hdr)) ? DTRT_OK : DTRT_ERR_CORRUPT;
+    ZSTD_freeDStream(ds);
+    free(comp);
+    if (result != DTRT_OK)
+        return result;
+
+    if (out_width)            *out_width            = rd_u32(hdr + 0);
+    if (out_height)           *out_height           = rd_u32(hdr + 4);
+    if (out_voxel_pool_count) *out_voxel_pool_count = rd_u32(hdr + 8);
+    if (out_chunk_count)      *out_chunk_count      = rd_u32(hdr + 12);
+    if (out_mip_level_count)  *out_mip_level_count  = hdr[16];
+    if (out_chunk_dim)        *out_chunk_dim        = hdr[17];
+    return DTRT_OK;
+}

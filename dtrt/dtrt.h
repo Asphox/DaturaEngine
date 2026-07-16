@@ -134,6 +134,26 @@ DTRT_API dtrt_result dtrt_load(const char* path, DTR_TerrainMapVoxel* out_map);
 */
 DTRT_API void dtrt_free_loaded_map(DTR_TerrainMapVoxel* map);
 
+/**
+* @brief Reads a .dtrt file's header counts without loading the whole terrain.
+*
+* Streaming-decompresses only the payload header, so it is cheap even on large
+* files. Any out-param may be NULL. Useful for tooling / stats (e.g. the Blender
+* exporter) that needs the real voxel-pool and chunk counts.
+*
+* @param path                 Source file path.
+* @param out_width            Map width  (may be NULL).
+* @param out_height           Map height (may be NULL).
+* @param out_voxel_pool_count Shared voxel-pool voxel count (may be NULL).
+* @param out_chunk_count      Deduplicated chunk count (may be NULL).
+* @param out_mip_level_count  Mip level count (may be NULL).
+* @param out_chunk_dim        Chunk side used at save (may be NULL).
+*/
+DTRT_API dtrt_result dtrt_read_info(const char* path,
+                                    uint32_t* out_width, uint32_t* out_height,
+                                    uint32_t* out_voxel_pool_count, uint32_t* out_chunk_count,
+                                    uint8_t* out_mip_level_count, uint8_t* out_chunk_dim);
+
 #ifdef __cplusplus
 }
 #endif
