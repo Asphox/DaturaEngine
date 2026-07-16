@@ -520,7 +520,8 @@ int main(int argc, char** argv)
     // exclusivement depuis map.dtrt (generee via l'argument --generate_map).
     DTR_TerrainMapVoxel terrain_map = {};
     {
-        const dtrt_result load_result = dtrt_load("dust4x.dtrt", &terrain_map);
+        //const dtrt_result load_result = dtrt_load("dust4x.dtrt", &terrain_map);
+        const dtrt_result load_result = dtrt_load("rift.dtrt", &terrain_map);
         if (load_result != DTRT_OK)
         {
             std::cerr << "Impossible de charger dust2.dtrt (code " << (int)load_result
