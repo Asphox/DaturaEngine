@@ -165,7 +165,11 @@ dans le chunk_pool reste delta comme v3.
 Réutilise tout le pipeline existant jusqu'au pool de voxels, ajoute une étape de
 chunking/dédup avant sérialisation.
 
-1. **Mips** — inchangé (`build_mip_levels`).
+1. **Mips** — `build_mip_levels`, **plancher `DTRT_MIP_MIN_DIM` (défaut = `DTRT_CHUNK_DIM` = 16)** :
+   on arrête de générer un niveau dès que sa dim passerait sous 16 (un tel niveau
+   tiendrait dans un unique chunk sous-rempli et a peu de valeur de LOD). Ainsi tout
+   niveau généré est une grille de chunks pleine (aucun padding) sur les maps ≥ 16.
+   Ex. 8192² : 10 niveaux (8192…16) au lieu de 14 ; 2048² : 8 ; 1024² : 7.
 2. **Dédup de colonnes / pool de voxels** — inchangé (`dedup_intern` + `build_pool`).
    À l'issue, on matérialise pour chaque (niveau, cellule) le descripteur résolu
    `{off, nb, ho}` (`off = distinct[id].offset`, ou canonique vide si `nb==0`).

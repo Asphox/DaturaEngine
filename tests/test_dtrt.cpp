@@ -363,15 +363,18 @@ TEST_CASE("DTR: same region shifted in elevation shares the chunk, differs by ba
 // Round-trip integrity (with mipmaps enabled)
 // ---------------------------------------------------------------------------
 
-TEST_CASE("DTR: 8x8 round-trip reconstructs every level-0 column exactly")
+TEST_CASE("DTR: 64x64 round-trip reconstructs every level-0 column exactly")
 {
-    dtrt_terrain* t = dtrt_new_terrain(8, 8);
+    // 64x64 so the mip pyramid keeps several levels under the DTRT_MIP_MIN_DIM(16)
+    // floor: 64 -> 32 -> 16 => 3 levels (8/4/2/1 are dropped, below one chunk).
+    const uint32_t N = 64;
+    dtrt_terrain* t = dtrt_new_terrain(N, N);
     REQUIRE(t != nullptr);
 
     DTR_TerrainVoxel buf[5];
     int16_t ho;
-    for (uint32_t y = 0; y < 8; y++)
-        for (uint32_t x = 0; x < 8; x++)
+    for (uint32_t y = 0; y < N; y++)
+        for (uint32_t x = 0; x < N; x++)
         {
             const uint32_t nb = gen_column(x, y, buf, &ho);
             REQUIRE(dtrt_push_voxel_column(t, buf, nb, ho, x, y) == DTRT_OK);
@@ -381,19 +384,18 @@ TEST_CASE("DTR: 8x8 round-trip reconstructs every level-0 column exactly")
     REQUIRE(save_and_load(t, &map) == DTRT_OK);
     dtrt_free_terrain(t);
 
-    CHECK((uint32_t)map.width == 8u);
-    CHECK((uint32_t)map.height == 8u);
-    // 8 -> 4 -> 2 -> 1 gives levels 0..3 => 4 mip levels.
-    CHECK(map.mip_level_count == 4);
+    CHECK((uint32_t)map.width == N);
+    CHECK((uint32_t)map.height == N);
+    CHECK(map.mip_level_count == 3);   // 64, 32, 16 (floor at DTRT_MIP_MIN_DIM)
     CHECK((uint32_t)map.chunk_dim == (uint32_t)DTRT_CHUNK_DIM);
     CHECK(map.chunk_pool != nullptr);
     CHECK(map.chunk_count > 0u);
     for (uint8_t L = 0; L < map.mip_level_count; L++)
         CHECK(map.mip_chunk_table[L] != nullptr);
 
-    for (uint32_t y = 0; y < 8; y++)
+    for (uint32_t y = 0; y < N; y++)
     {
-        for (uint32_t x = 0; x < 8; x++)
+        for (uint32_t x = 0; x < N; x++)
         {
             DTR_TerrainVoxel exp[5];
             int16_t exp_ho;

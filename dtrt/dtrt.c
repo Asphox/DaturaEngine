@@ -21,6 +21,15 @@
 #define DTRT_ZSTD_LEVEL       19
 #define DTRT_ZSTD_WINDOW_LOG  27
 
+// Mip pyramid floor: stop generating mip levels once a level would be smaller than
+// this on either axis. A chunk holds DTRT_CHUNK_DIM^2 columns, so a level below
+// that fits in a single (under-filled) chunk and carries little LOD value; capping
+// here keeps every generated level a full chunk grid (no padding) and drops the
+// ultra-coarse levels that the renderer rarely selects. Default = DTRT_CHUNK_DIM.
+#ifndef DTRT_MIP_MIN_DIM
+#define DTRT_MIP_MIN_DIM DTRT_CHUNK_DIM
+#endif
+
 // A voxel is exactly 4 bytes (color RGBA8862 = 3 bytes + height = 1 byte). The
 // whole format relies on this: voxels are hashed / compared as raw uint32.
 typedef char dtrt_static_assert_voxel_size[(sizeof(DTR_TerrainVoxel) == 4) ? 1 : -1];
@@ -854,9 +863,12 @@ static int build_mip_levels(const dtrt_terrain* t, dtrt_level* levels, uint8_t* 
     merge_scratch_init(&scratch);
 
     uint8_t count = 1;
+    // Floor at DTRT_MIP_MIN_DIM: only add a level if it stays a full chunk grid
+    // (>= DTRT_CHUNK_DIM on both axes). Coarser levels would be single under-filled
+    // chunks with little LOD value.
     while (count < DTR_TERRAIN_MAP_MAX_MIP_LEVELS &&
-           (levels[count - 1].width >> 1) >= 1u &&
-           (levels[count - 1].height >> 1) >= 1u)
+           (levels[count - 1].width >> 1) >= (uint32_t)DTRT_MIP_MIN_DIM &&
+           (levels[count - 1].height >> 1) >= (uint32_t)DTRT_MIP_MIN_DIM)
     {
         const dtrt_level* prev = &levels[count - 1];
         dtrt_level* cur = &levels[count];
