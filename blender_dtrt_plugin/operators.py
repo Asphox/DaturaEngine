@@ -322,7 +322,8 @@ class DTRT_OT_generate(_DtrtModalBase, Operator):
             # chunk pool). Reported verbatim, no reverse-engineering from file size.
             pool_bytes = 0
             try:
-                info = _get_lib(context).read_info(path)
+                lib = _get_lib(context)
+                info = lib.read_info(path)
                 D = info["chunk_dim"]
                 levels, table_bytes, chunk_pool_bytes = _dtrt_chunk_resident(
                     res.width, res.height, info["chunk_count"], D)
@@ -332,6 +333,19 @@ class DTRT_OT_generate(_DtrtModalBase, Operator):
                 res.stats["real_chunk_count"] = info["chunk_count"]
                 res.stats["real_table_bytes"] = table_bytes + chunk_pool_bytes
                 res.stats["real_mip_levels"] = levels
+
+                # Chunk-usage breakdown (shared pool across all mip levels).
+                try:
+                    cs = lib.read_chunk_stats(path)
+                    total = cs["total_cells"]
+                    uniq = cs["unique_chunks"]
+                    res.stats["chunk_cells"] = total
+                    res.stats["chunk_unique"] = uniq
+                    res.stats["chunk_empty"] = cs["empty_chunks"]
+                    res.stats["chunk_empty_cells"] = cs["empty_cells"]
+                    res.stats["chunk_reuse_pct"] = (100.0 * (total - uniq) / total) if total else 0.0
+                except DtrtError:
+                    pass
             except DtrtError:
                 pass  # older DLL without dtrt_read_info: skip the exact stats
 
@@ -384,6 +398,17 @@ STAT_DESCRIPTIONS = {
     "real_table": "Memoire RESIDENTE de la table des colonnes (format v4 chunke) : tables de "
                   "chunks par niveau (4 o/cellule) + pool de chunks deduplique "
                   "(chunk_count x 16x16 colonnes x 8 o). C'est ce que le moteur garde en RAM.",
+    "chunk_pool": "Chunks du pool partage : 'uniques' = chunks distincts (16x16 colonnes) "
+                  "gardes une seule fois ; 'cellules' = total des references de chunks sur TOUS "
+                  "les niveaux de mip. Le pool est partage entre niveaux (un meme chunk peut "
+                  "servir a plusieurs niveaux).",
+    "chunk_reuse": "Pourcentage de cellules de chunk qui reutilisent un chunk deja present "
+                   "(dedup) : (cellules - uniques) / cellules. Plus c'est haut, plus la map "
+                   "est repetitive et compacte en RAM.",
+    "chunk_empty": "Chunks entierement vides (toutes colonnes vides) : 'uniques' = combien de "
+                   "chunks distincts sont vides (typiquement 1, le chunk canonique vide) ; "
+                   "'cellules' = combien de positions de la grille pointent dessus (zones hors "
+                   "terrain / trous).",
 }
 
 

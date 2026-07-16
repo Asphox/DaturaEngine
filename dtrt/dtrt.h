@@ -154,6 +154,24 @@ DTRT_API dtrt_result dtrt_read_info(const char* path,
                                     uint32_t* out_voxel_pool_count, uint32_t* out_chunk_count,
                                     uint8_t* out_mip_level_count, uint8_t* out_chunk_dim);
 
+/**
+* @brief Computes chunk-usage statistics for a .dtrt file (loads it internally).
+*
+* Any out-param may be NULL. Chunks are shared across all mip levels, so the
+* counts are global:
+*   - total_cells   : total chunk-table cells over ALL mip levels (references);
+*   - unique_chunks : distinct chunks in the shared pool (== chunk_count);
+*   - empty_chunks  : distinct chunks whose columns are ALL empty;
+*   - empty_cells   : cells referencing an all-empty chunk.
+* Reuse can be derived as (total_cells - unique_chunks) / total_cells.
+*/
+DTRT_API dtrt_result dtrt_read_chunk_stats(const char* path,
+                                           uint32_t* out_mip_levels,
+                                           uint32_t* out_total_cells,
+                                           uint32_t* out_unique_chunks,
+                                           uint32_t* out_empty_chunks,
+                                           uint32_t* out_empty_cells);
+
 #ifdef __cplusplus
 }
 #endif

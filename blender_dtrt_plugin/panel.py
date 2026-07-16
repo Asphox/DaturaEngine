@@ -110,6 +110,12 @@ class DTRT_PT_main(Panel):
                         s["real_pool_bytes"] / 1048576.0, s.get("real_pool_voxels", 0)))
                     fstat("real_table", "Table reelle", "%.2f Mo" % (
                         s.get("real_table_bytes", 0) / 1048576.0))
+                if "chunk_unique" in s:
+                    fstat("chunk_pool", "Chunks uniq/cell", "%d / %d" % (
+                        s["chunk_unique"], s.get("chunk_cells", 0)))
+                    fstat("chunk_reuse", "Chunks reutil.", "%.1f %%" % s.get("chunk_reuse_pct", 0.0))
+                    fstat("chunk_empty", "Chunks vides", "%d  (%d cell.)" % (
+                        s.get("chunk_empty", 0), s.get("chunk_empty_cells", 0)))
 
             # --- warnings ----------------------------------------------
             if res.warnings:

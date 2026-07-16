@@ -104,6 +104,14 @@ class DtrtLib:
                 ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
                 ctypes.POINTER(ctypes.c_uint8),  ctypes.POINTER(ctypes.c_uint8),
             ]
+        if hasattr(l, "dtrt_read_chunk_stats"):
+            l.dtrt_read_chunk_stats.restype = ctypes.c_int
+            l.dtrt_read_chunk_stats.argtypes = [
+                ctypes.c_char_p,
+                ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
 
     # -- high level helpers ---------------------------------------------------
 
@@ -162,6 +170,32 @@ class DtrtLib:
             "width": w.value, "height": h.value,
             "voxel_pool_count": pool.value, "chunk_count": chunks.value,
             "mip_level_count": mips.value, "chunk_dim": cdim.value,
+        }
+
+    def read_chunk_stats(self, path):
+        """Chunk-usage stats for a .dtrt file (loads it internally).
+
+        Returns dict(mip_levels, total_cells, unique_chunks, empty_chunks,
+        empty_cells). Chunks are shared across mip levels, so counts are global.
+        Requires a DLL exporting dtrt_read_chunk_stats (v4+).
+        """
+        if not hasattr(self.lib, "dtrt_read_chunk_stats"):
+            raise DtrtError("dtrt.dll trop ancienne (pas de dtrt_read_chunk_stats) : reconstruis-la.")
+        try:
+            raw = path.encode("mbcs")
+        except (LookupError, UnicodeError):
+            raw = path.encode("utf-8")
+        lvl = ctypes.c_uint32(); cells = ctypes.c_uint32()
+        uniq = ctypes.c_uint32(); empty = ctypes.c_uint32(); ecells = ctypes.c_uint32()
+        code = self.lib.dtrt_read_chunk_stats(
+            raw, ctypes.byref(lvl), ctypes.byref(cells),
+            ctypes.byref(uniq), ctypes.byref(empty), ctypes.byref(ecells))
+        if code != DTRT_OK:
+            raise DtrtError("dtrt_read_chunk_stats -> %s" % result_name(code))
+        return {
+            "mip_levels": lvl.value, "total_cells": cells.value,
+            "unique_chunks": uniq.value, "empty_chunks": empty.value,
+            "empty_cells": ecells.value,
         }
 
 

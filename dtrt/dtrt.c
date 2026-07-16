@@ -1593,3 +1593,63 @@ dtrt_result dtrt_read_info(const char* path,
     if (out_chunk_dim)        *out_chunk_dim        = hdr[17];
     return DTRT_OK;
 }
+
+dtrt_result dtrt_read_chunk_stats(const char* path,
+                                  uint32_t* out_mip_levels,
+                                  uint32_t* out_total_cells,
+                                  uint32_t* out_unique_chunks,
+                                  uint32_t* out_empty_chunks,
+                                  uint32_t* out_empty_cells)
+{
+    if (!path)
+        return DTRT_ERR_INVALID_ARG;
+
+    DTR_TerrainMapVoxel m;
+    dtrt_result r = dtrt_load(path, &m);
+    if (r != DTRT_OK)
+        return r;
+
+    const uint32_t W = (uint32_t)m.width, H = (uint32_t)m.height;
+
+    // Flag chunks whose columns are all empty (nb_voxels == 0).
+    uint8_t* is_empty = (uint8_t*)malloc(m.chunk_count ? m.chunk_count : 1u);
+    if (!is_empty) { dtrt_free_loaded_map(&m); return DTRT_ERR_OOM; }
+    uint32_t empty_chunks = 0;
+    for (uint32_t ci = 0; ci < m.chunk_count; ci++)
+    {
+        const DTR_TerrainVoxelColumn* cols = m.chunk_pool + (size_t)ci * DTRT_CHUNK_AREA;
+        uint8_t e = 1;
+        for (uint32_t k = 0; k < (uint32_t)DTRT_CHUNK_AREA; k++)
+            if (cols[k].nb_voxels != 0u) { e = 0; break; }
+        is_empty[ci] = e;
+        empty_chunks += e;
+    }
+
+    // Walk every level's chunk table: total references + those hitting empty chunks.
+    uint32_t total_cells = 0, empty_cells = 0;
+    for (uint8_t L = 0; L < m.mip_level_count; L++)
+    {
+        const uint32_t w = W >> L, h = H >> L;
+        const uint32_t cgw = (w >= DTRT_CHUNK_DIM) ? (w / DTRT_CHUNK_DIM) : 1u;
+        const uint32_t cgh = (h >= DTRT_CHUNK_DIM) ? (h / DTRT_CHUNK_DIM) : 1u;
+        const uint32_t ncell = cgw * cgh;
+        const DTR_TerrainChunkRef* table = m.mip_chunk_table[L];
+        for (uint32_t i = 0; i < ncell; i++)
+        {
+            total_cells++;
+            if (is_empty[DTR_CHUNKREF_INDEX(table[i])])
+                empty_cells++;
+        }
+    }
+
+    free(is_empty);
+
+    if (out_mip_levels)    *out_mip_levels    = m.mip_level_count;
+    if (out_total_cells)   *out_total_cells   = total_cells;
+    if (out_unique_chunks) *out_unique_chunks = m.chunk_count;
+    if (out_empty_chunks)  *out_empty_chunks  = empty_chunks;
+    if (out_empty_cells)   *out_empty_cells   = empty_cells;
+
+    dtrt_free_loaded_map(&m);
+    return DTRT_OK;
+}
