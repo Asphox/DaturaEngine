@@ -521,11 +521,6 @@
 <p>The tiles are written along the same z-order curve as everything else, so a whole 16-wide band of references lands in a couple of cache lines. When the renderer sweeps a ray across the world it stays inside one tile for about sixteen steps before it has to look up the next, so the extra indirection is one table read amortised over an entire crossing.</p>
 <p>The detail pyramid comes along for free. Every zoom level keeps its own small table of tile references, but they all draw from <strong>one shared chunk catalogue</strong>, so a coarse tile that happens to match a fine one is stored only once. And because a chunk already <em>is</em> a 16×16 tile, there is nothing to gain by shrinking the pyramid below a single chunk — Datura stops the levels there instead of baking coarser copies no ray will ever sample.</p>
 
-<div class="grid2">
-  <div class="stat"><div class="big">349,525 → 5,447</div><div class="lbl">tile references, summed across every zoom level of a repetitive 8192×8192 world, resolve to this many distinct chunks in the shared catalogue. A varied, hand-built 2048² level dedups less, but still meaningfully.</div></div>
-  <div class="stat"><div class="big">1 in 16</div><div class="lbl">steps on which a ray has to re-read the tile table; the other fifteen reuse the chunk it is already standing inside.</div></div>
-</div>
-
 <div class="note">The payoff lands in memory rather than on disk — zstd already collapses the repeated entries inside the file, so the tiling is what keeps the world compact once it is <em>loaded</em>. It also sets streaming up naturally: a chunk is the obvious unit to pull off disk only when it comes into view.</div>
 
 <h3 id="fmt-deal">Slow to save, quick to load</h3>
