@@ -460,8 +460,8 @@
 </div>
 
 <h3 id="fmt-chunks">A catalogue of tiles</h3>
-<p>The catalogue of shapes shares the world's <em>matter</em>, but not its <em>bookkeeping</em>. Every cell still needs its own eight-byte entry saying which shape it wears and where it stands. Eight bytes is nothing, until you count the cells: an 8192 by 8192 world has 67 million of them, so the table of entries alone runs past half a gigabyte, held in memory the whole time the level is loaded. And most of those rows are identical, because a repeated region repeats its <em>entries</em>, not only its blocks.</p>
-<p>So Datura plays the very same trick a second time, one level up. It cuts the grid into <strong>16 by 16 tiles</strong> — <em>chunks</em> — and builds a shared catalogue of <em>distinct chunks</em>. A stretch of flat ground, a building copied down a street, a tiled floor: each such neighbourhood is stored once, and every place it appears just points at it. The catalogue of column shapes gets a bigger sibling above it, a catalogue of whole tiles.</p>
+<p>Terrain repeats at more than one scale. A single column repeats — that is what the catalogue of shapes captures. But whole <em>neighbourhoods</em> repeat too: a stretch of flat ground, a building copied down a street, a tiled floor, the same overhang cloned along a ridge. Datura captures that larger repetition with the same move, one scale up.</p>
+<p>It cuts the grid into <strong>16 by 16 tiles</strong> — <em>chunks</em> — and keeps one shared catalogue of <em>distinct chunks</em>. Each neighbourhood that recurs is stored once, and every place it appears simply points at it. The catalogue of column shapes gains a sibling above it: a catalogue of whole tiles. This matters because the grid needs a reference for every tile, and a world is vast — an 8192 by 8192 map is 67 million cells — so sharing whole tiles is what lets that reference table stay compact enough to hold comfortably in memory, most of it collapsing onto a handful of distinct chunks.</p>
 
 <div class="fig">
 <svg viewBox="0 0 720 300" font-family="monospace" font-size="11">
@@ -517,16 +517,16 @@
 <div class="cap">The containment pyramid: a chunk is 16×16 columns, a column is a stack of blocks, a block is four bytes. Each level is deduplicated against a shared catalogue of its own — tiles above, shapes below.</div>
 </div>
 
-<p>A tile reference is small, <strong>four bytes</strong>: three to name a chunk in the catalogue, and one for a per-tile base height. That last byte earns its keep exactly like a column's altitude did — two identical neighbourhoods sitting at different elevations are still the same chunk, sharing one entry and differing only by that base. Shape and elevation are kept apart at both levels.</p>
+<p>A tile reference is small, <strong>four bytes</strong>: three to name a chunk in the catalogue, and one for a per-tile base height. That last byte earns its keep exactly like a column's altitude does — two identical neighbourhoods sitting at different elevations are still the same chunk, sharing one entry and differing only by that base. Shape and elevation are kept apart at both scales.</p>
 <p>The tiles are written along the same z-order curve as everything else, so a whole 16-wide band of references lands in a couple of cache lines. When the renderer sweeps a ray across the world it stays inside one tile for about sixteen steps before it has to look up the next, so the extra indirection is one table read amortised over an entire crossing.</p>
 <p>The detail pyramid comes along for free. Every zoom level keeps its own small table of tile references, but they all draw from <strong>one shared chunk catalogue</strong>, so a coarse tile that happens to match a fine one is stored only once. And because a chunk already <em>is</em> a 16×16 tile, there is nothing to gain by shrinking the pyramid below a single chunk — Datura stops the levels there instead of baking coarser copies no ray will ever sample.</p>
 
 <div class="grid2">
-  <div class="stat"><div class="big">683 → 12 MB</div><div class="lbl">the resident column table of a repetitive 8192×8192 world, once identical 16×16 tiles collapse onto one catalogue entry. A varied, hand-built 2048² level saves less — roughly half.</div></div>
+  <div class="stat"><div class="big">349,525 → 5,447</div><div class="lbl">tile references, summed across every zoom level of a repetitive 8192×8192 world, resolve to this many distinct chunks in the shared catalogue. A varied, hand-built 2048² level dedups less, but still meaningfully.</div></div>
   <div class="stat"><div class="big">1 in 16</div><div class="lbl">steps on which a ray has to re-read the tile table; the other fifteen reuse the chunk it is already standing inside.</div></div>
 </div>
 
-<div class="note">This is a memory win, not a file-size one — zstd already collapsed the repeated entries on disk. Keeping the world <em>deduplicated in memory</em> is what shrinks the live footprint, and it is the groundwork for streaming: a chunk is the natural unit to pull off disk only when it comes into view.</div>
+<div class="note">The payoff lands in memory rather than on disk — zstd already collapses the repeated entries inside the file, so the tiling is what keeps the world compact once it is <em>loaded</em>. It also sets streaming up naturally: a chunk is the obvious unit to pull off disk only when it comes into view.</div>
 
 <h3 id="fmt-deal">Slow to save, quick to load</h3>
 <p>Step back and the whole format is one lopsided bargain. Saving a <code>.dtrt</code> does a lot of work: it dedupes and nests every column into a catalogue, groups the cells into a second catalogue of tiles, builds the full detail pyramid, regroups everything into tidy streams, and runs a strong compressor over the result. That takes real time.</p>
