@@ -1,26 +1,27 @@
 // test_dtrt.cpp - unit tests for the .dtrt terrain format (dtrt/dtrt.c).
 //
-// Focus of this suite: the two compression stages of dtrt_save() as observed
-// through a full save -> load round-trip:
+// Focus of this suite: the compression stages of dtrt_save() as observed through
+// a full save -> load round-trip:
 //   1. exact column deduplication  (identical column sequences share one slice
 //      of the shared voxel pool, incl. same-shape columns at different
 //      height_offset);
 //   2. sub-column reuse            (a column that is a contiguous sub-portion of
 //      a longer column reuses that longer column's slice instead of appending
-//      its own copy).
+//      its own copy);
+//   3. chunk deduplication (v4)    (identical DTRT_CHUNK_DIM^2 regions collapse to
+//      one shared chunk; same shape at a different elevation shares the chunk and
+//      differs only by the per-cell i8 base).
 //
-// DTR_TerrainMapVoxel does not expose the pool length, so we prove both stages
-// through each column's index_start_voxel (its offset into the shared pool):
+// The loaded map exposes a chunked layout (chunk_pool + per-level chunk tables),
+// so columns are read back through dtr_terrain_column_at(). Column offsets into the
+// shared voxel pool still prove stages 1-2:
 //   - dedup  => two columns resolve to the SAME offset;
 //   - reuse  => the short column's [offset, offset+nb) range lies INSIDE the
 //               long column's range, and the pooled bytes match.
 //
 // Isolation trick for the exact-offset assertions: a 2x1 map has height 1, so
-// build_mip_levels() generates no mip levels (height>>1 == 0) and Morton
-// z-order stays bijective (only bit 0 of x is used). The shared pool then
-// contains ONLY the two level-0 columns, making offsets fully predictable.
-// The broader 8x8 cases keep mipmaps on and assert only offset-equality /
-// per-column reconstruction, which hold regardless of the extra mip pool data.
+// build_mip_levels() generates no mip levels (height>>1 == 0). The shared pool
+// then contains ONLY the two level-0 columns, making offsets fully predictable.
 
 #include "doctest.h"
 
@@ -36,8 +37,8 @@
 
 namespace {
 
-// Morton z-order column index, identical to dtrt.c's dtrt_zorder / the terrain
-// renderer convention. Used to translate (x, y) into the loaded columns array.
+// Morton z-order index, identical to dtrt.c's dtrt_zorder / the terrain renderer
+// convention. Used to translate (cx, cy) into the loaded chunk table.
 uint32_t zorder(uint32_t x, uint32_t y)
 {
     x &= 0x0000ffffu;
@@ -53,6 +54,18 @@ uint32_t zorder(uint32_t x, uint32_t y)
     y = (y | (y << 1)) & 0x55555555u;
 
     return (y << 1) | x;
+}
+
+// Resolves a loaded column at (x, y) of level L through the chunked accessor,
+// returning the descriptor by value with its ABSOLUTE height_offset (the chunk
+// base folded back in) so the round-trip assertions read like the source data.
+DTR_TerrainVoxelColumn col_at(const DTR_TerrainMapVoxel& m, uint8_t L, uint32_t x, uint32_t y)
+{
+    int32_t base = 0;
+    const DTR_TerrainVoxelColumn* c = dtr_terrain_column_at(&m, L, x, y, &base);
+    DTR_TerrainVoxelColumn r = *c;
+    r.height_offset = (int16_t)(base + (int32_t)c->height_offset);
+    return r;
 }
 
 // Builds a distinctive voxel from an integer tag so different tags yield
@@ -120,8 +133,8 @@ TEST_CASE("DTR: identical columns are deduplicated (share one pool slice)")
     REQUIRE(save_and_load(t, &map) == DTRT_OK);
     dtrt_free_terrain(t);
 
-    const DTR_TerrainVoxelColumn& c0 = map.columns[zorder(0, 0)];
-    const DTR_TerrainVoxelColumn& c1 = map.columns[zorder(1, 0)];
+    const DTR_TerrainVoxelColumn c0 = col_at(map, 0, 0, 0);
+    const DTR_TerrainVoxelColumn c1 = col_at(map, 0, 1, 0);
 
     CHECK(c0.nb_voxels == 3);
     CHECK(c1.nb_voxels == 3);
@@ -149,12 +162,12 @@ TEST_CASE("DTR: a whole 8x8 map of identical columns collapses to one slice")
     REQUIRE(save_and_load(t, &map) == DTRT_OK);
     dtrt_free_terrain(t);
 
-    const uint32_t shared = map.columns[zorder(0, 0)].index_start_voxel;
+    const uint32_t shared = col_at(map, 0, 0, 0).index_start_voxel;
     for (uint32_t y = 0; y < 8; y++)
     {
         for (uint32_t x = 0; x < 8; x++)
         {
-            const DTR_TerrainVoxelColumn& c = map.columns[zorder(x, y)];
+            const DTR_TerrainVoxelColumn c = col_at(map, 0, x, y);
             CHECK(c.nb_voxels == 4);
             CHECK(c.index_start_voxel == shared);   // all 64 columns dedup to one slice
         }
@@ -180,11 +193,11 @@ TEST_CASE("DTR: same shape at different height_offset shares voxel data")
     REQUIRE(save_and_load(t, &map) == DTRT_OK);
     dtrt_free_terrain(t);
 
-    const DTR_TerrainVoxelColumn& c0 = map.columns[zorder(0, 0)];
-    const DTR_TerrainVoxelColumn& c1 = map.columns[zorder(1, 0)];
+    const DTR_TerrainVoxelColumn c0 = col_at(map, 0, 0, 0);
+    const DTR_TerrainVoxelColumn c1 = col_at(map, 0, 1, 0);
 
     CHECK(c0.index_start_voxel == c1.index_start_voxel);   // shared voxels
-    CHECK(c0.height_offset == 10);                          // distinct elevations
+    CHECK(c0.height_offset == 10);                          // distinct elevations (absolute)
     CHECK(c1.height_offset == 50);
     CHECK(c0.nb_voxels == 4);
     CHECK(c1.nb_voxels == 4);
@@ -208,8 +221,8 @@ TEST_CASE("DTR: distinct columns are NOT merged")
     REQUIRE(save_and_load(t, &map) == DTRT_OK);
     dtrt_free_terrain(t);
 
-    const DTR_TerrainVoxelColumn& c0 = map.columns[zorder(0, 0)];
-    const DTR_TerrainVoxelColumn& c1 = map.columns[zorder(1, 0)];
+    const DTR_TerrainVoxelColumn c0 = col_at(map, 0, 0, 0);
+    const DTR_TerrainVoxelColumn c1 = col_at(map, 0, 1, 0);
 
     CHECK(c0.index_start_voxel != c1.index_start_voxel);
     for (uint32_t i = 0; i < 3; i++)
@@ -247,8 +260,8 @@ TEST_CASE("DTR: a sub-column reuses a slice of the longer column")
     REQUIRE(save_and_load(t, &map) == DTRT_OK);
     dtrt_free_terrain(t);
 
-    const DTR_TerrainVoxelColumn& cl = map.columns[zorder(0, 0)];   // long
-    const DTR_TerrainVoxelColumn& cs = map.columns[zorder(1, 0)];   // short
+    const DTR_TerrainVoxelColumn cl = col_at(map, 0, 0, 0);   // long
+    const DTR_TerrainVoxelColumn cs = col_at(map, 0, 1, 0);   // short
 
     REQUIRE(cl.nb_voxels == 8);
     REQUIRE(cs.nb_voxels == 5);
@@ -268,6 +281,80 @@ TEST_CASE("DTR: a sub-column reuses a slice of the longer column")
         CHECK(voxeq(map.voxel_pool[cl.index_start_voxel + i], lng[i]));
     for (uint32_t i = 0; i < 5; i++)
         CHECK(voxeq(map.voxel_pool[cs.index_start_voxel + i], shrt[i]));
+
+    dtrt_free_loaded_map(&map);
+}
+
+// ---------------------------------------------------------------------------
+// Chunk deduplication (v4)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("DTR: identical 16x16 regions collapse to one shared chunk")
+{
+    // 32x32 -> level 0 is a 2x2 grid of DTRT_CHUNK_DIM(16) chunks. Fill chunk cell
+    // (0,0) and chunk cell (1,1) with the SAME per-local-position geometry; the two
+    // deduplicate to one chunk, so their chunk-table indices must match.
+    REQUIRE((uint32_t)DTRT_CHUNK_DIM == 16u);
+
+    dtrt_terrain* t = dtrt_new_terrain(32, 32);
+    REQUIRE(t != nullptr);
+    for (uint32_t ly = 0; ly < 16; ly++)
+        for (uint32_t lx = 0; lx < 16; lx++)
+        {
+            DTR_TerrainVoxel v[2] = { mkvox((int)(lx * 5u + ly), (uint8_t)(2 + (lx & 3u))),
+                                      mkvox((int)(ly * 7u + lx), (uint8_t)(1 + (ly & 3u))) };
+            const int16_t ho = (int16_t)lx;
+            REQUIRE(dtrt_push_voxel_column(t, v, 2, ho, lx,        ly)        == DTRT_OK);
+            REQUIRE(dtrt_push_voxel_column(t, v, 2, ho, 16u + lx,  16u + ly)  == DTRT_OK);
+        }
+
+    DTR_TerrainMapVoxel map;
+    REQUIRE(save_and_load(t, &map) == DTRT_OK);
+    dtrt_free_terrain(t);
+
+    const DTR_TerrainChunkRef r00 = map.mip_chunk_table[0][zorder(0, 0)];
+    const DTR_TerrainChunkRef r11 = map.mip_chunk_table[0][zorder(1, 1)];
+    CHECK_MESSAGE(DTR_CHUNKREF_INDEX(r00) == DTR_CHUNKREF_INDEX(r11),
+                  "identical regions must share one chunk in the pool");
+    CHECK(DTR_CHUNKREF_BASE(r00) == DTR_CHUNKREF_BASE(r11));   // same elevation -> same base
+
+    // A couple of columns still reconstruct correctly through both cells.
+    CHECK(voxeq(map.voxel_pool[col_at(map, 0, 3, 4).index_start_voxel],
+                map.voxel_pool[col_at(map, 0, 19, 20).index_start_voxel]));
+
+    dtrt_free_loaded_map(&map);
+}
+
+TEST_CASE("DTR: same region shifted in elevation shares the chunk, differs by base")
+{
+    // Two 16x16 regions with identical geometry but one raised by +20: the chunk
+    // is normalized against its i8 base, so both dedup to ONE chunk and differ only
+    // by the per-cell base.
+    dtrt_terrain* t = dtrt_new_terrain(32, 32);
+    REQUIRE(t != nullptr);
+    for (uint32_t ly = 0; ly < 16; ly++)
+        for (uint32_t lx = 0; lx < 16; lx++)
+        {
+            DTR_TerrainVoxel v[3] = { mkvox((int)(lx + ly), (uint8_t)3),
+                                      mkvox((int)(lx * 2u + ly), (uint8_t)2),
+                                      mkvox((int)(ly * 2u + lx), (uint8_t)4) };
+            const int16_t ho = (int16_t)(lx & 7u);
+            REQUIRE(dtrt_push_voxel_column(t, v, 3, ho,               lx,       ly)       == DTRT_OK);
+            REQUIRE(dtrt_push_voxel_column(t, v, 3, (int16_t)(ho + 20), 16u + lx, 16u + ly) == DTRT_OK);
+        }
+
+    DTR_TerrainMapVoxel map;
+    REQUIRE(save_and_load(t, &map) == DTRT_OK);
+    dtrt_free_terrain(t);
+
+    const DTR_TerrainChunkRef r00 = map.mip_chunk_table[0][zorder(0, 0)];
+    const DTR_TerrainChunkRef r11 = map.mip_chunk_table[0][zorder(1, 1)];
+    CHECK_MESSAGE(DTR_CHUNKREF_INDEX(r00) == DTR_CHUNKREF_INDEX(r11),
+                  "vertically-shifted identical regions must share one chunk");
+    CHECK(DTR_CHUNKREF_BASE(r11) - DTR_CHUNKREF_BASE(r00) == 20);
+
+    // Absolute elevations differ by exactly 20 at matching local positions.
+    CHECK(col_at(map, 0, 5, 6).height_offset + 20 == col_at(map, 0, 21, 22).height_offset);
 
     dtrt_free_loaded_map(&map);
 }
@@ -298,9 +385,11 @@ TEST_CASE("DTR: 8x8 round-trip reconstructs every level-0 column exactly")
     CHECK((uint32_t)map.height == 8u);
     // 8 -> 4 -> 2 -> 1 gives levels 0..3 => 4 mip levels.
     CHECK(map.mip_level_count == 4);
+    CHECK((uint32_t)map.chunk_dim == (uint32_t)DTRT_CHUNK_DIM);
+    CHECK(map.chunk_pool != nullptr);
+    CHECK(map.chunk_count > 0u);
     for (uint8_t L = 0; L < map.mip_level_count; L++)
-        CHECK(map.mip_columns[L] != nullptr);
-    CHECK(map.columns == map.mip_columns[0]);   // documented alias
+        CHECK(map.mip_chunk_table[L] != nullptr);
 
     for (uint32_t y = 0; y < 8; y++)
     {
@@ -310,7 +399,7 @@ TEST_CASE("DTR: 8x8 round-trip reconstructs every level-0 column exactly")
             int16_t exp_ho;
             const uint32_t exp_nb = gen_column(x, y, exp, &exp_ho);
 
-            const DTR_TerrainVoxelColumn& c = map.columns[zorder(x, y)];
+            const DTR_TerrainVoxelColumn c = col_at(map, 0, x, y);
             CHECK(c.nb_voxels == exp_nb);
             CHECK(c.height_offset == exp_ho);
             for (uint32_t v = 0; v < exp_nb; v++)

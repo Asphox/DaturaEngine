@@ -917,6 +917,125 @@ static int build_mip_levels(const dtrt_terrain* t, dtrt_level* levels, uint8_t* 
 }
 
 // ---------------------------------------------------------------------------
+// Chunk dedup (v4)
+//
+// After the voxel pool is built, every (level, cell) column has a resolved
+// descriptor {off, nb, ho}. We group those into DTRT_CHUNK_DIM^2 chunks (local
+// z-order), normalize ho against a per-chunk i8 base (min ho, clamped), and dedup
+// identical chunks into a shared chunk pool. Two regions with the same geometry
+// (even at a different elevation, within the i8 band) collapse to one chunk.
+// ---------------------------------------------------------------------------
+
+// One column descriptor as stored/hashed inside a chunk. Must be exactly 8 bytes
+// (no padding) so chunks can be hashed / compared as raw bytes, and so it matches
+// the resident DTR_TerrainVoxelColumn layout the loader fills.
+typedef struct { uint32_t off; uint16_t nb; int16_t ho; } dtrt_coldesc;
+typedef char dtrt_static_assert_coldesc_size[(sizeof(dtrt_coldesc) == 8) ? 1 : -1];
+
+typedef struct
+{
+    int32_t*        slots;      // hash slot -> chunk id (-1 empty)
+    uint32_t        slot_mask;
+    dtrt_coldesc*   chunks;     // [count * DTRT_CHUNK_AREA] normalized descriptors
+    uint32_t        count;
+    uint32_t        cap;        // capacity in chunks
+} dtrt_chunkdedup;
+
+static int chunkdedup_init(dtrt_chunkdedup* d)
+{
+    const uint32_t slot_cap = 1u << 14;     // 16384 slots, grown as needed
+    d->slots = (int32_t*)malloc(slot_cap * sizeof(int32_t));
+    d->cap = 1u << 12;                       // 4096 chunks initial
+    d->chunks = (dtrt_coldesc*)malloc((size_t)d->cap * DTRT_CHUNK_AREA * sizeof(dtrt_coldesc));
+    if (!d->slots || !d->chunks)
+    {
+        free(d->slots); free(d->chunks);
+        d->slots = NULL; d->chunks = NULL;
+        return -1;
+    }
+    for (uint32_t i = 0; i < slot_cap; i++)
+        d->slots[i] = -1;
+    d->slot_mask = slot_cap - 1u;
+    d->count = 0;
+    return 0;
+}
+
+static void chunkdedup_free(dtrt_chunkdedup* d)
+{
+    free(d->slots);
+    free(d->chunks);
+    d->slots = NULL;
+    d->chunks = NULL;
+}
+
+static uint32_t chunk_hash(const dtrt_coldesc* c)
+{
+    const uint8_t* p = (const uint8_t*)c;
+    const size_t n = (size_t)DTRT_CHUNK_AREA * sizeof(dtrt_coldesc);
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
+}
+
+static int chunkdedup_rehash(dtrt_chunkdedup* d)
+{
+    uint32_t new_cap = (d->slot_mask + 1u) << 1;
+    int32_t* slots = (int32_t*)malloc(new_cap * sizeof(int32_t));
+    if (!slots)
+        return -1;
+    for (uint32_t i = 0; i < new_cap; i++)
+        slots[i] = -1;
+    const uint32_t mask = new_cap - 1u;
+    for (uint32_t id = 0; id < d->count; id++)
+    {
+        uint32_t s = chunk_hash(&d->chunks[(size_t)id * DTRT_CHUNK_AREA]) & mask;
+        while (slots[s] != -1)
+            s = (s + 1u) & mask;
+        slots[s] = (int32_t)id;
+    }
+    free(d->slots);
+    d->slots = slots;
+    d->slot_mask = mask;
+    return 0;
+}
+
+// Returns the chunk id for the given normalized chunk (DTRT_CHUNK_AREA descriptors
+// in local z-order), inserting it if new. Returns UINT32_MAX on OOM.
+static uint32_t chunkdedup_intern(dtrt_chunkdedup* d, const dtrt_coldesc* chunk)
+{
+    const size_t bytes = (size_t)DTRT_CHUNK_AREA * sizeof(dtrt_coldesc);
+    uint32_t h = chunk_hash(chunk);
+    uint32_t s = h & d->slot_mask;
+    while (d->slots[s] != -1)
+    {
+        uint32_t id = (uint32_t)d->slots[s];
+        if (memcmp(&d->chunks[(size_t)id * DTRT_CHUNK_AREA], chunk, bytes) == 0)
+            return id;
+        s = (s + 1u) & d->slot_mask;
+    }
+    // New chunk: grow storage if needed.
+    if (d->count >= d->cap)
+    {
+        uint32_t new_cap = d->cap << 1;
+        dtrt_coldesc* p = (dtrt_coldesc*)realloc(d->chunks, (size_t)new_cap * DTRT_CHUNK_AREA * sizeof(dtrt_coldesc));
+        if (!p)
+            return UINT32_MAX;
+        d->chunks = p;
+        d->cap = new_cap;
+    }
+    uint32_t id = d->count++;
+    memcpy(&d->chunks[(size_t)id * DTRT_CHUNK_AREA], chunk, bytes);
+    d->slots[s] = (int32_t)id;
+    // Keep load factor < 0.7.
+    if ((d->count * 10u) >= ((d->slot_mask + 1u) * 7u))
+    {
+        if (chunkdedup_rehash(d) != 0)
+            return UINT32_MAX;
+    }
+    return id;
+}
+
+// ---------------------------------------------------------------------------
 // Save
 // ---------------------------------------------------------------------------
 
@@ -982,57 +1101,148 @@ dtrt_result dtrt_save(const dtrt_terrain* t, const char* path)
         return DTRT_ERR_OOM;
     }
 
-    // 3. Build the SoA payload (delta-coded where it helps). Each level's column
-    //    streams are emitted in turn, then the single shared voxel pool.
+    // 3. Chunk + dedup the resolved column descriptors (v4). Every level is
+    //    chunked; a coarse level (dim < DTRT_CHUNK_DIM) is a single under-filled
+    //    chunk. Per-column height_offset is normalized against a per-chunk i8 base.
+    dtrt_chunkdedup cd;
+    if (chunkdedup_init(&cd) != 0)
+    {
+        free(pool); free(col_distinct); dedup_free(&dedup);
+        free_levels(levels, mip_level_count);
+        return DTRT_ERR_OOM;
+    }
+    DTR_TerrainChunkRef* level_refs[DTR_TERRAIN_MAP_MAX_MIP_LEVELS] = { 0 };
+    uint32_t level_ncell[DTR_TERRAIN_MAP_MAX_MIP_LEVELS] = { 0 };
+    dtrt_coldesc* scratch = (dtrt_coldesc*)malloc((size_t)DTRT_CHUNK_AREA * sizeof(dtrt_coldesc));
+    int chunk_oom = (scratch == NULL);
+
+    base = 0;
+    for (uint8_t L = 0; L < mip_level_count && !chunk_oom; L++)
+    {
+        const dtrt_level* lv = &levels[L];
+        const uint32_t w = lv->width, h = lv->height;
+        const uint32_t cgw = (w >= DTRT_CHUNK_DIM) ? (w / DTRT_CHUNK_DIM) : 1u;
+        const uint32_t cgh = (h >= DTRT_CHUNK_DIM) ? (h / DTRT_CHUNK_DIM) : 1u;
+        const uint32_t ncell = cgw * cgh;
+        level_ncell[L] = ncell;
+        level_refs[L] = (DTR_TerrainChunkRef*)malloc((size_t)ncell * sizeof(DTR_TerrainChunkRef));
+        if (!level_refs[L]) { chunk_oom = 1; break; }
+
+        for (uint32_t cy = 0; cy < cgh && !chunk_oom; cy++)
+        for (uint32_t cx = 0; cx < cgw && !chunk_oom; cx++)
+        {
+            // chunk base = min ho over real, non-empty columns; i8-clamped.
+            int32_t cbase = 0x7fffffff;
+            int any = 0;
+            for (uint32_t ly = 0; ly < DTRT_CHUNK_DIM; ly++)
+            for (uint32_t lx = 0; lx < DTRT_CHUNK_DIM; lx++)
+            {
+                const uint32_t gx = cx * DTRT_CHUNK_DIM + lx;
+                const uint32_t gy = cy * DTRT_CHUNK_DIM + ly;
+                if (gx >= w || gy >= h) continue;
+                const uint32_t ci = dtrt_zorder(gx, gy);
+                if (lv->col_nb[ci] == 0u) continue;
+                if (lv->col_height_offset[ci] < cbase) cbase = lv->col_height_offset[ci];
+                any = 1;
+            }
+            if (!any) cbase = 0;
+            if (cbase < -128) cbase = -128; else if (cbase > 127) cbase = 127;
+
+            // Fill the chunk in LOCAL z-order (padding / empty -> canonical {0,0,0}).
+            for (uint32_t ly = 0; ly < DTRT_CHUNK_DIM; ly++)
+            for (uint32_t lx = 0; lx < DTRT_CHUNK_DIM; lx++)
+            {
+                const uint32_t s = dtrt_zorder(lx, ly);
+                dtrt_coldesc d = { 0u, 0u, 0 };
+                const uint32_t gx = cx * DTRT_CHUNK_DIM + lx;
+                const uint32_t gy = cy * DTRT_CHUNK_DIM + ly;
+                if (gx < w && gy < h)
+                {
+                    const uint32_t ci = dtrt_zorder(gx, gy);
+                    const uint32_t nb = lv->col_nb[ci];
+                    if (nb != 0u)
+                    {
+                        const uint32_t id = col_distinct[base + ci];   // != NO_SEQ since nb > 0
+                        d.off = dedup.distinct[id].offset;
+                        d.nb  = (uint16_t)nb;
+                        d.ho  = (int16_t)((int32_t)lv->col_height_offset[ci] - cbase);
+                    }
+                }
+                scratch[s] = d;
+            }
+
+            const uint32_t chunk_id = chunkdedup_intern(&cd, scratch);
+            if (chunk_id == UINT32_MAX) { chunk_oom = 1; break; }
+            level_refs[L][dtrt_zorder(cx, cy)] = DTR_CHUNKREF_MAKE(chunk_id, cbase);
+        }
+        base += lv->num_columns;
+    }
+
+    if (chunk_oom)
+    {
+        for (uint8_t L = 0; L < mip_level_count; L++) free(level_refs[L]);
+        free(scratch);
+        chunkdedup_free(&cd);
+        free(pool); free(col_distinct); dedup_free(&dedup);
+        free_levels(levels, mip_level_count);
+        return DTRT_ERR_OOM;
+    }
+
+    const uint32_t chunk_count = cd.count;
+    const uint32_t total_chunk_cols = chunk_count * (uint32_t)DTRT_CHUNK_AREA;
+
+    // 4. Build the SoA payload (delta-coded where it helps).
     dtrt_buf payload;
     buf_init(&payload);
     buf_u32(&payload, t->width);
     buf_u32(&payload, t->height);
-    buf_u32(&payload, t->num_columns);      // level 0 column count
     buf_u32(&payload, pool_count);
+    buf_u32(&payload, chunk_count);
     buf_u8(&payload, mip_level_count);
+    buf_u8(&payload, (uint8_t)DTRT_CHUNK_DIM);
 
-    base = 0;
+    // Per level: chunk_index (u32 delta, reset per level) then chunk_base (i8).
+    // Runs of identical indices (dedup) -> runs of 0 after delta -> zstd crushes them.
     for (uint8_t L = 0; L < mip_level_count; L++)
     {
-        const dtrt_level* lv = &levels[L];
-        // index_start_voxel: delta-coded per level (reset prev to 0 at each level).
-        // Empty columns (NO_SEQ) emit a 0 delta and DO NOT advance prev_off: their
-        // offset is never read (nb_voxels == 0), and keeping prev_off intact means
-        //   - runs of empty columns become runs of 0 (zstd crushes them), and
-        //   - the next occupied column deltas against the previous OCCUPIED column
-        //     (a small value) instead of restarting from an absolute offset.
-        // The loader is unchanged: `off += delta` reconstructs an unused offset for
-        // empties, so this needs no format/version change.
-        uint32_t prev_off = 0;
-        for (uint32_t c = 0; c < lv->num_columns; c++)
+        const uint32_t ncell = level_ncell[L];
+        uint32_t prev = 0;
+        for (uint32_t i = 0; i < ncell; i++)
         {
-            uint32_t id = col_distinct[base + c];
-            if (id == NO_SEQ)
-            {
-                buf_u32(&payload, 0u);
-            }
-            else
-            {
-                const uint32_t off = dedup.distinct[id].offset;
-                buf_u32(&payload, off - prev_off);
-                prev_off = off;
-            }
+            const uint32_t idx = DTR_CHUNKREF_INDEX(level_refs[L][i]);
+            buf_u32(&payload, idx - prev);
+            prev = idx;
         }
-        // nb_voxels: raw (small, often constant -> compresses to runs)
-        for (uint32_t c = 0; c < lv->num_columns; c++)
-            buf_u16(&payload, (uint16_t)lv->col_nb[c]);
-        // height_offset: raw i16
-        for (uint32_t c = 0; c < lv->num_columns; c++)
-            buf_u16(&payload, (uint16_t)lv->col_height_offset[c]);
-        base += lv->num_columns;
+        for (uint32_t i = 0; i < ncell; i++)
+            buf_u8(&payload, (uint8_t)(int8_t)DTR_CHUNKREF_BASE(level_refs[L][i]));
     }
+
+    // Chunk pool (SoA over all chunk columns, local z-order within each chunk).
+    // index_start_voxel: global delta; empty columns emit 0 and do NOT advance prev.
+    {
+        uint32_t prev_off = 0;
+        for (uint32_t k = 0; k < total_chunk_cols; k++)
+        {
+            const dtrt_coldesc* d = &cd.chunks[k];
+            if (d->nb == 0u)
+                buf_u32(&payload, 0u);
+            else { buf_u32(&payload, d->off - prev_off); prev_off = d->off; }
+        }
+        for (uint32_t k = 0; k < total_chunk_cols; k++)
+            buf_u16(&payload, cd.chunks[k].nb);
+        for (uint32_t k = 0; k < total_chunk_cols; k++)
+            buf_u16(&payload, (uint16_t)cd.chunks[k].ho);
+    }
+
     // voxel pool (shared). Kept as AoS [r g ba h] per voxel: the pool compresses
     // via LZ matches on repeated 4-byte voxel runs (reused column shapes), so
     // splitting into byte planes destroys those matches and balloons the file
     // (measured +240..270% on dust2). Do NOT deinterleave.
     buf_append(&payload, pool, (size_t)pool_count * 4u);
 
+    for (uint8_t L = 0; L < mip_level_count; L++) free(level_refs[L]);
+    free(scratch);
+    chunkdedup_free(&cd);
     free(pool);
     free(col_distinct);
     dedup_free(&dedup);
@@ -1163,22 +1373,31 @@ dtrt_result dtrt_load(const char* path, DTR_TerrainMapVoxel* out_map)
     }
     free(comp);
 
-    // Parse the SoA payload (v2: per-level column streams + one shared pool).
-    if (uncompressed_size < 17u)
+    // Parse the SoA payload (v4: header, per-level chunk tables, shared chunk pool,
+    // shared voxel pool).
+    if (uncompressed_size < 18u)
     {
         free(payload);
         return DTRT_ERR_CORRUPT;
     }
     const uint8_t* p = payload;
-    uint32_t width       = rd_u32(p +  0);
-    uint32_t height      = rd_u32(p +  4);
-    uint32_t num_columns = rd_u32(p +  8);      // level 0 column count
-    uint32_t pool_count  = rd_u32(p + 12);
+    uint32_t width           = rd_u32(p +  0);
+    uint32_t height          = rd_u32(p +  4);
+    uint32_t pool_count      = rd_u32(p +  8);
+    uint32_t chunk_count     = rd_u32(p + 12);
     uint8_t  mip_level_count = p[16];
+    uint8_t  file_chunk_dim  = p[17];
+
+    // The renderer uses the compile-time DTRT_CHUNK_DIM, so a file built with a
+    // different chunk size is rejected as an incompatible version.
+    if (file_chunk_dim != (uint8_t)DTRT_CHUNK_DIM)
+    {
+        free(payload);
+        return DTRT_ERR_BAD_VERSION;
+    }
 
     // Validate the header and reconstruct the expected payload size.
-    if (!dtrt_is_pow2(width) || !dtrt_is_pow2(height) ||
-        (uint64_t)width * height != num_columns ||
+    if (!dtrt_is_pow2(width) || !dtrt_is_pow2(height) || chunk_count == 0u ||
         mip_level_count < 1u || mip_level_count > DTR_TERRAIN_MAP_MAX_MIP_LEVELS ||
         (width >> (mip_level_count - 1u)) == 0u || (height >> (mip_level_count - 1u)) == 0u)
     {
@@ -1186,12 +1405,15 @@ dtrt_result dtrt_load(const char* path, DTR_TerrainMapVoxel* out_map)
         return DTRT_ERR_CORRUPT;
     }
 
-    uint64_t need = 17ull;
+    uint64_t need = 18ull;
     for (uint8_t L = 0; L < mip_level_count; L++)
     {
-        uint64_t ncol = (uint64_t)(width >> L) * (uint64_t)(height >> L);
-        need += ncol * 8ull;                    // 4 (offset delta) + 2 (nb) + 2 (height_offset)
+        const uint32_t w = width >> L, h = height >> L;
+        const uint32_t cgw = (w >= DTRT_CHUNK_DIM) ? (w / DTRT_CHUNK_DIM) : 1u;
+        const uint32_t cgh = (h >= DTRT_CHUNK_DIM) ? (h / DTRT_CHUNK_DIM) : 1u;
+        need += (uint64_t)cgw * cgh * 5ull;                     // 4 (index delta) + 1 (base)
     }
+    need += (uint64_t)chunk_count * DTRT_CHUNK_AREA * 8ull;     // 4 + 2 + 2 per chunk column
     need += (uint64_t)pool_count * 4ull;
     if (need != (uint64_t)uncompressed_size)
     {
@@ -1201,9 +1423,11 @@ dtrt_result dtrt_load(const char* path, DTR_TerrainMapVoxel* out_map)
 
     DTR_TerrainVoxel* pool =
         (DTR_TerrainVoxel*)malloc((size_t)(pool_count ? pool_count : 1u) * sizeof(DTR_TerrainVoxel));
-    if (!pool)
+    DTR_TerrainVoxelColumn* chunk_pool =
+        (DTR_TerrainVoxelColumn*)malloc((size_t)chunk_count * DTRT_CHUNK_AREA * sizeof(DTR_TerrainVoxelColumn));
+    if (!pool || !chunk_pool)
     {
-        free(payload);
+        free(pool); free(chunk_pool); free(payload);
         return DTRT_ERR_OOM;
     }
 
@@ -1211,52 +1435,81 @@ dtrt_result dtrt_load(const char* path, DTR_TerrainMapVoxel* out_map)
     memset(out_map, 0, sizeof(*out_map));
     out_map->width = (DTR_ETerrainMapDimension)width;
     out_map->height = (DTR_ETerrainMapDimension)height;
-    out_map->voxel_pool = pool;
     out_map->mip_level_count = mip_level_count;
+    out_map->chunk_dim = (uint8_t)DTRT_CHUNK_DIM;
+    out_map->voxel_pool = pool;
+    out_map->chunk_pool = chunk_pool;
+    out_map->chunk_count = chunk_count;
 
-    const uint8_t* cur = payload + 17;
+    // Per-level chunk tables (index delta-coded per level, base raw i8).
+    const uint8_t* cur = payload + 18;
     for (uint8_t L = 0; L < mip_level_count; L++)
     {
-        const uint32_t ncol = (width >> L) * (height >> L);
-        DTR_TerrainVoxelColumn* columns =
-            (DTR_TerrainVoxelColumn*)malloc((size_t)ncol * sizeof(DTR_TerrainVoxelColumn));
-        if (!columns)
+        const uint32_t w = width >> L, h = height >> L;
+        const uint32_t cgw = (w >= DTRT_CHUNK_DIM) ? (w / DTRT_CHUNK_DIM) : 1u;
+        const uint32_t cgh = (h >= DTRT_CHUNK_DIM) ? (h / DTRT_CHUNK_DIM) : 1u;
+        const uint32_t ncell = cgw * cgh;
+
+        DTR_TerrainChunkRef* table =
+            (DTR_TerrainChunkRef*)malloc((size_t)ncell * sizeof(DTR_TerrainChunkRef));
+        if (!table)
         {
             free(payload);
             dtrt_free_loaded_map(out_map);
             return DTRT_ERR_OOM;
         }
-        out_map->mip_columns[L] = columns;
+        out_map->mip_chunk_table[L] = table;
 
-        const uint8_t* p_off = cur;
-        const uint8_t* p_nb  = p_off + (size_t)ncol * 4u;
-        const uint8_t* p_ho  = p_nb  + (size_t)ncol * 2u;
+        const uint8_t* p_idx  = cur;
+        const uint8_t* p_base = p_idx + (size_t)ncell * 4u;
 
-        uint32_t off = 0;
-        for (uint32_t c = 0; c < ncol; c++)
+        uint32_t idx = 0;
+        for (uint32_t i = 0; i < ncell; i++)
         {
-            off += rd_u32(p_off + (size_t)c * 4u);      // un-delta (per level)
-            uint16_t nb = rd_u16(p_nb + (size_t)c * 2u);
-            int16_t  ho = (int16_t)rd_u16(p_ho + (size_t)c * 2u);
-
-            if ((uint64_t)off + nb > pool_count)        // slice must be in range
+            idx += rd_u32(p_idx + (size_t)i * 4u);      // un-delta (per level, u32 wrap)
+            if (idx >= chunk_count)                     // ref must point into the pool
             {
                 free(payload);
                 dtrt_free_loaded_map(out_map);
                 return DTRT_ERR_CORRUPT;
             }
-            columns[c].index_start_voxel = off;
-            columns[c].nb_voxels = nb;
-            columns[c].height_offset = ho;
+            table[i] = DTR_CHUNKREF_MAKE(idx, (int8_t)p_base[i]);
         }
-        cur = p_ho + (size_t)ncol * 2u;
+        cur = p_base + (size_t)ncell;
     }
 
-    // Shared voxel pool follows all the per-level column streams (AoS, see save).
+    // Shared chunk pool (SoA over all chunk columns). index_start_voxel un-delta'd
+    // globally; empty columns (nb == 0) keep prev unchanged, as on save.
+    {
+        const uint32_t total = chunk_count * (uint32_t)DTRT_CHUNK_AREA;
+        const uint8_t* p_off = cur;
+        const uint8_t* p_nb  = p_off + (size_t)total * 4u;
+        const uint8_t* p_ho  = p_nb  + (size_t)total * 2u;
+
+        uint32_t off = 0;
+        for (uint32_t k = 0; k < total; k++)
+        {
+            off += rd_u32(p_off + (size_t)k * 4u);
+            uint16_t nb = rd_u16(p_nb + (size_t)k * 2u);
+            int16_t  ho = (int16_t)rd_u16(p_ho + (size_t)k * 2u);
+
+            if (nb != 0u && (uint64_t)off + nb > pool_count)    // slice must be in range
+            {
+                free(payload);
+                dtrt_free_loaded_map(out_map);
+                return DTRT_ERR_CORRUPT;
+            }
+            chunk_pool[k].index_start_voxel = off;
+            chunk_pool[k].nb_voxels = nb;
+            chunk_pool[k].height_offset = ho;
+        }
+        cur = p_ho + (size_t)total * 2u;
+    }
+
+    // Shared voxel pool follows (AoS, see save).
     memcpy(pool, cur, (size_t)pool_count * 4u);
     free(payload);
 
-    out_map->columns = out_map->mip_columns[0];     // alias for compatibility
     return DTRT_OK;
 }
 
@@ -1266,11 +1519,13 @@ void dtrt_free_loaded_map(DTR_TerrainMapVoxel* map)
         return;
     for (uint8_t L = 0; L < map->mip_level_count; L++)
     {
-        free(map->mip_columns[L]);
-        map->mip_columns[L] = NULL;
+        free(map->mip_chunk_table[L]);
+        map->mip_chunk_table[L] = NULL;
     }
+    free(map->chunk_pool);
+    map->chunk_pool = NULL;
+    map->chunk_count = 0;
     free(map->voxel_pool);
     map->voxel_pool = NULL;
-    map->columns = NULL;            // aliased mip_columns[0], already freed
     map->mip_level_count = 0;
 }

@@ -3,6 +3,7 @@
 #define DTR_TERRAIN_RENDERER_H
 
 #include <stdint.h>
+#include <stddef.h>
 #include <assert.h>
 #include "dtr_color.h"
 #include "dtr_math.h"
@@ -71,16 +72,68 @@ typedef enum DTR_ETerrainMapDimension
 // to 1, so 14 levels including level 0.
 #define DTR_TERRAIN_MAP_MAX_MIP_LEVELS 14
 
+// ---------------------------------------------------------------------------
+// Chunked column layout (see docs/dtrt_v4_chunked_layout.md)
+//
+// Column descriptors are grouped into DTRT_CHUNK_DIM x DTRT_CHUNK_DIM chunks and
+// deduplicated (like the voxel pool dedups columns): the per-level table stores a
+// small DTR_TerrainChunkRef per chunk cell, and the actual descriptors live once
+// each in a shared chunk_pool. This collapses the O(width*height) resident column
+// table (measured -49% on dust2, -96% on the 8192^2 dust4x).
+// ---------------------------------------------------------------------------
+
+#define DTRT_CHUNK_DIM      16u                              // chunk side in columns (power of 2)
+#define DTRT_CHUNK_SHIFT    4u                               // log2(DTRT_CHUNK_DIM)
+#define DTRT_CHUNK_AREA     (DTRT_CHUNK_DIM * DTRT_CHUNK_DIM)// columns per chunk (256)
+
+// Chunk table entry: bits [0..23] = chunk index into chunk_pool, bits [24..31] =
+// signed i8 base height offset added to each column's (chunk-relative) height_offset.
+// 4 bytes -> 16 refs per 64-byte cache line; z-order keeps 2D locality.
+typedef uint32_t DTR_TerrainChunkRef;
+
+#define DTR_CHUNKREF_INDEX(r)   ((uint32_t)((r) & 0x00FFFFFFu))
+#define DTR_CHUNKREF_BASE(r)    ((int32_t)(int8_t)((uint32_t)(r) >> 24))
+#define DTR_CHUNKREF_MAKE(i, b) ((uint32_t)((uint32_t)(i) & 0x00FFFFFFu) | ((uint32_t)(uint8_t)(int8_t)(b) << 24))
+
 typedef struct DTR_TerrainMapVoxel
 {
 	DTR_ETerrainMapDimension	    width;          // level 0 dimensions
 	DTR_ETerrainMapDimension	    height;
-    DTR_TerrainVoxelColumn*         columns;        // == mip_columns[0] (kept as an alias for compatibility)
-	DTR_TerrainVoxel*               voxel_pool;     // SHARED by every mip level (index_start_voxel is global)
     uint8_t                         mip_level_count;    // >= 1 (1 means no mipmaps, only level 0)
-    // Per-level column arrays. Level L has (width>>L)*(height>>L) columns in Morton z-order.
-    DTR_TerrainVoxelColumn*         mip_columns[DTR_TERRAIN_MAP_MAX_MIP_LEVELS];
+    uint8_t                         chunk_dim;          // == DTRT_CHUNK_DIM (validated on load)
+
+	DTR_TerrainVoxel*               voxel_pool;     // SHARED by every level (index_start_voxel is global)
+
+    // Shared chunk pool: chunk_count chunks, each DTRT_CHUNK_AREA columns in LOCAL
+    // z-order. height_offset here is RELATIVE to the chunk base (see the table).
+    DTR_TerrainVoxelColumn*         chunk_pool;     // [chunk_count * DTRT_CHUNK_AREA]
+    uint32_t                        chunk_count;
+
+    // Per-level chunk table (ALL levels chunked; coarse levels < DTRT_CHUNK_DIM are
+    // a single under-filled chunk). Level L has ceil((width>>L)/D)*ceil((height>>L)/D)
+    // entries in Morton z-order over the chunk grid.
+    DTR_TerrainChunkRef*            mip_chunk_table[DTR_TERRAIN_MAP_MAX_MIP_LEVELS];
 }DTR_TerrainMapVoxel;
+
+/**
+* @brief Resolves the column at level-L grid coordinate (col_x, col_y).
+*
+* col_x/col_y are already reduced into the level dimensions (i.e. (raw >> L) then
+* pmod into (width>>L, height>>L)). *out_base receives the chunk base to add to the
+* returned column's (chunk-relative) height_offset for the absolute elevation.
+* Branch-free: every level is chunked.
+*/
+static inline const DTR_TerrainVoxelColumn*
+dtr_terrain_column_at(const DTR_TerrainMapVoxel* m, uint8_t L,
+                      uint32_t col_x, uint32_t col_y, int32_t* out_base)
+{
+    const uint32_t cx = col_x >> DTRT_CHUNK_SHIFT, cy = col_y >> DTRT_CHUNK_SHIFT;
+    const DTR_TerrainChunkRef ref = m->mip_chunk_table[L][xy_to_zorder_index(cx, cy)];
+    *out_base = DTR_CHUNKREF_BASE(ref);
+    const uint32_t lx = col_x & (DTRT_CHUNK_DIM - 1u), ly = col_y & (DTRT_CHUNK_DIM - 1u);
+    return m->chunk_pool + (size_t)DTR_CHUNKREF_INDEX(ref) * DTRT_CHUNK_AREA
+                         + xy_to_zorder_index(lx, ly);
+}
 
 /**
 * @brief Parameters for the terrain renderer (terrain to draw commands)

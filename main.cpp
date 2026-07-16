@@ -521,7 +521,8 @@ int main(int argc, char** argv)
     DTR_TerrainMapVoxel terrain_map = {};
     {
         //const dtrt_result load_result = dtrt_load("dust4x.dtrt", &terrain_map);
-        const dtrt_result load_result = dtrt_load("rift.dtrt", &terrain_map);
+        // v4 format only: re-export legacy v3 maps (dust*/rift) before loading them.
+        const dtrt_result load_result = dtrt_load("map.dtrt", &terrain_map);
         if (load_result != DTRT_OK)
         {
             std::cerr << "Impossible de charger dust2.dtrt (code " << (int)load_result
@@ -682,8 +683,10 @@ int main(int argc, char** argv)
             const float pos_z = pfmodf(camera->z, (float)terrain_map.height);
             const uint32_t pos_x_i = (uint32_t)pos_x;
             const uint32_t pos_z_i = (uint32_t)pos_z;
-            uint32_t index_voxel = renderer_params.terrain_map->columns[pos_x_i + pos_z_i * heightmap_width_i].index_start_voxel;
-            const float offset_height = renderer_params.terrain_map->columns[pos_x_i + pos_z_i * heightmap_width_i].height_offset;
+            int32_t follow_base = 0;
+            const DTR_TerrainVoxelColumn* follow_col = dtr_terrain_column_at(&terrain_map, 0, pos_x_i, pos_z_i, &follow_base);
+            uint32_t index_voxel = follow_col->index_start_voxel;
+            const float offset_height = (float)(follow_base + (int32_t)follow_col->height_offset);
             //camera->y = fmaxf(renderer_params.terrain_map->voxel_pool[index_voxel].height + 20.0f + offset_height, camera->y);
 
             graphical_pipeline->terrain_renderer(&renderer_params);

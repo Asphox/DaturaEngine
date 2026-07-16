@@ -8,15 +8,18 @@
 // stored internally in Morton z-order, matching the layout expected by the
 // terrain renderer (see dtr_terrain_renderer.h).
 //
-// On export (dtrt_save) the terrain is compressed in two stages:
+// On export (dtrt_save) the terrain is compressed in three stages:
 //   1. Column merging: identical column voxel-sequences are deduplicated and a
 //      column that is a contiguous sub-portion of a larger one reuses that
 //      slice of the shared voxel pool. height_offset is stored per-column, so
 //      columns with the same shape at different elevations also share data.
-//   2. The serialized payload (map header + columns + voxel pool) is laid out
-//      stream-by-stream (SoA), delta-coded where it helps, then packed with
-//      zstd (long-distance matching + a large window), which exploits the long,
-//      low-entropy runs that repeat across the whole map.
+//   2. Chunk dedup (v4): the resolved column descriptors are grouped into
+//      DTRT_CHUNK_DIM x DTRT_CHUNK_DIM chunks, normalized against a per-chunk i8
+//      base height, and deduplicated into a shared chunk pool. Each level then
+//      stores only a small chunk table (u24 pool index + i8 base) per chunk cell.
+//   3. The serialized payload (header + per-level chunk tables + chunk pool +
+//      voxel pool) is laid out stream-by-stream (SoA), delta-coded where it helps,
+//      then packed with zstd (long-distance matching + a large window).
 //
 // File layout:
 //   'D' 'T' 'R' 'T'                      (4 byte magic)
@@ -46,9 +49,13 @@ extern "C" {
 #  define DTRT_API
 #endif
 
-// v3: payload compressed with zstd (was a built-in LZSS in v2). The SoA payload
-// layout is otherwise unchanged from v2.
-#define DTRT_VERSION 3u
+// v4: column descriptors are grouped into DTRT_CHUNK_DIM^2 chunks and deduplicated
+// (a spatial analogue of the voxel-pool column dedup), collapsing the resident
+// column table. The per-level payload becomes a small chunk table (u24 index +
+// i8 base) plus one shared, deduplicated chunk pool. See docs/dtrt_v4_chunked_layout.md.
+// No backward compatibility: the loader reads v4 only.
+// v3: payload compressed with zstd (was a built-in LZSS in v2).
+#define DTRT_VERSION 4u
 
 /**
 * @brief Result codes returned by the dtrt API.
@@ -111,9 +118,10 @@ DTRT_API dtrt_result dtrt_save(const dtrt_terrain* terrain, const char* path);
 /**
 * @brief Loads a .dtrt file into a renderer-ready terrain map.
 *
-* On success out_map->columns and out_map->voxel_pool are freshly allocated and
-* must be released with dtrt_free_loaded_map. The columns array is in Morton
-* z-order, directly usable by dtr_terrain_renderer.
+* On success out_map->chunk_pool, out_map->mip_chunk_table[*] and
+* out_map->voxel_pool are freshly allocated and must be released with
+* dtrt_free_loaded_map. The layout (chunk tables + shared chunk pool, Morton
+* z-order) is directly usable by dtr_terrain_renderer.
 *
 * @param path    Source file path.
 * @param out_map Destination map (its previous contents are overwritten).

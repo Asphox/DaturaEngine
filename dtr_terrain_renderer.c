@@ -29,6 +29,35 @@
 // over-budget columns are obvious on screen. Compiled out entirely when undefined.
 //#define DTR_DEBUG_MARK_RAY_DRAW_COMMAND_OVERFLOW
 
+// Amortized chunked-column resolver (see docs/dtrt_v4_chunked_layout.md). A ray
+// stays ~DTRT_CHUNK_DIM steps inside one chunk cell, so we cache the current cell's
+// chunk base pointer + base height and only re-read the chunk table on a crossing
+// (~1 step in DTRT_CHUNK_DIM). A level change or pmod wrap invalidates via the key.
+typedef struct
+{
+    int                     lvl;
+    uint32_t                cx, cy;
+    DTR_TerrainVoxelColumn* cols;      // base of the current chunk inside chunk_pool
+    int32_t                 base;      // chunk base height offset
+} dtr_chunk_cache;
+
+static __forceinline DTR_TerrainVoxelColumn* dtr_resolve_chunked(
+    const DTR_TerrainMapVoxel* restrict m, dtr_chunk_cache* restrict c,
+    int lvl, uint32_t col_x, uint32_t col_y, int32_t* restrict out_base)
+{
+    const uint32_t cx = col_x >> DTRT_CHUNK_SHIFT, cy = col_y >> DTRT_CHUNK_SHIFT;
+    if (lvl != c->lvl || cx != c->cx || cy != c->cy)
+    {
+        const DTR_TerrainChunkRef ref = m->mip_chunk_table[lvl][xy_to_zorder_index(cx, cy)];
+        c->cols = m->chunk_pool + (size_t)DTR_CHUNKREF_INDEX(ref) * DTRT_CHUNK_AREA;
+        c->base = DTR_CHUNKREF_BASE(ref);
+        c->lvl = lvl; c->cx = cx; c->cy = cy;
+    }
+    *out_base = c->base;
+    const uint32_t lx = col_x & (DTRT_CHUNK_DIM - 1u), ly = col_y & (DTRT_CHUNK_DIM - 1u);
+    return c->cols + xy_to_zorder_index(lx, ly);
+}
+
 typedef struct DTR_ColumnSection
 {
     // Stored as float (they only ever hold exact integer pixel rows in [0, screen_height]):
@@ -286,12 +315,17 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
         uint32_t prefetched_ray_x_i[DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE] = { 0 };
         uint32_t prefetched_ray_y_i[DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE] = { 0 };
         DTR_TerrainVoxelColumn* prefetched_voxel_column[DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE] = { 0 };
+        // Chunk base height per prefetched slot: absolute height_offset = base + column.height_offset.
+        int16_t prefetched_chunk_base[DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE] = { 0 };
 
         // The prefetch frontier marches with a level-dependent step (2^level): coarser
         // mip levels far from the camera advance faster (the performance win). The
         // frontier level is bumped monotonically as the distance crosses each threshold.
         float prefetch_frontier_distance = ray_range_min_distance;
         int prefetch_frontier_level = 0;
+        // Chunk resolver cache, fresh per ray (invalid key so the first resolve misses).
+        dtr_chunk_cache ccache;
+        ccache.lvl = -1; ccache.cx = 0xFFFFFFFFu; ccache.cy = 0xFFFFFFFFu;
         for (int i = 0; i < DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE; ++i)
         {
             while (prefetch_frontier_level < mip_max_level && prefetch_frontier_distance >= mip_switch_distance[prefetch_frontier_level + 1])
@@ -303,7 +337,11 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
             const uint32_t ry = (uint32_t)(camera->z + prefetched_compensed_distance[i] * current_ray_sin);
             prefetched_ray_x_i[i] = rx;
             prefetched_ray_y_i[i] = ry;
-            prefetched_voxel_column[i] = terrain_map->mip_columns[lvl] + xy_to_zorder_index(dtr_fast_pmod2p(rx >> lvl, heightmap_width_i >> lvl), dtr_fast_pmod2p(ry >> lvl, heightmap_height_i >> lvl));
+            int32_t cbase;
+            prefetched_voxel_column[i] = dtr_resolve_chunked(terrain_map, &ccache, lvl,
+                dtr_fast_pmod2p(rx >> lvl, heightmap_width_i >> lvl),
+                dtr_fast_pmod2p(ry >> lvl, heightmap_height_i >> lvl), &cbase);
+            prefetched_chunk_base[i] = (int16_t)cbase;
             _mm_prefetch((const char*)(prefetched_voxel_column[i]), _MM_HINT_T0);
             prefetch_frontier_distance += (float)(1u << lvl);
         }
@@ -334,7 +372,8 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
             _mm_prefetch((const char*)(terrain_map->voxel_pool + index_start_voxel), _MM_HINT_T0);
 
             const DTR_TerrainVoxelColumn current_voxel_column = *prefetched_voxel_column[current_info_index];
-            const float current_column_height_offset = current_voxel_column.height_offset;
+            const float current_column_height_offset =
+                (float)((int32_t)prefetched_chunk_base[current_info_index] + (int32_t)current_voxel_column.height_offset);
             current_distance = prefetched_distance[current_info_index];
             u_current_distance = dtr_fast_pf_to_u32(current_distance);
 
@@ -352,7 +391,11 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
             const uint32_t ray_y_i = (uint32_t)(camera->z + prefetched_compensed_distance[current_info_index] * current_ray_sin);
             prefetched_ray_x_i[current_info_index] = ray_x_i;
             prefetched_ray_y_i[current_info_index] = ray_y_i;
-            prefetched_voxel_column[current_info_index] = terrain_map->mip_columns[refill_lvl] + xy_to_zorder_index(dtr_fast_pmod2p(ray_x_i >> refill_lvl, heightmap_width_i >> refill_lvl), dtr_fast_pmod2p(ray_y_i >> refill_lvl, heightmap_height_i >> refill_lvl));
+            int32_t refill_cbase;
+            prefetched_voxel_column[current_info_index] = dtr_resolve_chunked(terrain_map, &ccache, refill_lvl,
+                dtr_fast_pmod2p(ray_x_i >> refill_lvl, heightmap_width_i >> refill_lvl),
+                dtr_fast_pmod2p(ray_y_i >> refill_lvl, heightmap_height_i >> refill_lvl), &refill_cbase);
+            prefetched_chunk_base[current_info_index] = (int16_t)refill_cbase;
             _mm_prefetch((const char*)(prefetched_voxel_column[current_info_index]), _MM_HINT_T0);
             prefetch_frontier_distance += (float)(1u << refill_lvl);
 
