@@ -1,0 +1,771 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inside Datura: voxel terrain, from file to frame</title>
+<style>
+  :root{
+    --bg:#0f1216; --panel:#171b21; --panel2:#1d232b; --ink:#e7ecf1; --dim:#9aa7b4;
+    --line:#2a323c; --accent:#57c7ff; --accent2:#ffcb6b; --green:#8ce99a; --red:#ff8080;
+    --violet:#c792ea; --mono:"SFMono-Regular",ui-monospace,"Cascadia Code",Consolas,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);
+    line-height:1.7;font-size:18px;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:820px;margin:0 auto;padding:0 22px}
+  header.hero{padding:82px 0 46px;border-bottom:1px solid var(--line);
+    background:radial-gradient(1200px 440px at 18% -10%,rgba(199,146,234,.14),transparent 60%);}
+  .kicker{color:var(--violet);font-family:var(--mono);font-size:13px;letter-spacing:.18em;
+    text-transform:uppercase;margin:0 0 14px}
+  h1{font-size:48px;line-height:1.06;margin:0 0 18px;letter-spacing:-.02em}
+  .lede{font-size:21px;color:var(--dim);max-width:66ch;margin:0}
+  .meta{margin-top:26px;color:var(--dim);font-size:14px;font-family:var(--mono)}
+  .part-head{margin:88px 0 6px;padding-top:26px;border-top:2px solid var(--violet)}
+  .part-head .pk{color:var(--violet);font-family:var(--mono);font-size:13px;letter-spacing:.16em;text-transform:uppercase}
+  .part-head h2{font-size:36px;margin:6px 0 0;letter-spacing:-.02em}
+  h3{font-size:26px;margin:52px 0 6px;letter-spacing:-.01em;scroll-margin-top:20px}
+  h4{font-size:20px;margin:34px 0 4px;color:#fff}
+  p{margin:16px 0}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  code{font-family:var(--mono);font-size:.85em;background:var(--panel2);padding:2px 6px;
+    border-radius:5px;color:#dfe7ef;border:1px solid var(--line)}
+  strong{color:#fff}
+  em{color:var(--accent2);font-style:normal}
+  .toc{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:24px 28px;margin:38px 0}
+  .toc h4{margin:0 0 14px;color:var(--dim);font-family:var(--mono);font-size:13px;text-transform:uppercase;letter-spacing:.08em}
+  .toc .cols{display:grid;grid-template-columns:1fr 1fr;gap:22px 34px}
+  .toc .grp{font-family:var(--mono);font-size:12px;color:var(--violet);letter-spacing:.06em;text-transform:uppercase;margin:0 0 6px}
+  .toc ul{margin:0 0 4px;padding-left:18px}
+  .toc li{margin:4px 0}
+  .toc a{color:var(--ink)}
+  .note{background:linear-gradient(180deg,rgba(87,199,255,.08),rgba(87,199,255,.03));
+    border:1px solid #26445a;border-left:3px solid var(--accent);border-radius:8px;padding:14px 18px;margin:22px 0;font-size:16.5px}
+  .warn{background:rgba(255,203,107,.06);border:1px solid #4d4127;border-left:3px solid var(--accent2);
+    border-radius:8px;padding:14px 18px;margin:22px 0;font-size:16.5px}
+  .fig{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:22px;margin:30px 0}
+  .fig svg{display:block;width:100%;height:auto}
+  .cap{color:var(--dim);font-size:14px;margin-top:12px;text-align:center;font-style:italic;line-height:1.5}
+  .gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:16px;margin:24px 0}
+  .gallery figure{margin:0;background:var(--panel2);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  .gallery a{display:block;line-height:0}
+  .gallery img{display:block;width:100%;height:auto;background:#0b0e12}
+  .gallery figcaption{padding:10px 12px;font-size:13px;color:var(--dim);line-height:1.42}
+  .gallery figcaption b{color:var(--ink);font-weight:600}
+  .srcnote{color:var(--dim);font-size:12.5px;font-style:italic;margin-top:2px}
+  table{width:100%;border-collapse:collapse;margin:24px 0;font-size:15.5px}
+  th,td{text-align:left;padding:11px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--accent);font-family:var(--mono);font-size:12.5px;text-transform:uppercase;letter-spacing:.06em}
+  tbody tr:hover{background:var(--panel)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:24px 0}
+  @media(max-width:680px){.grid2,.toc .cols{grid-template-columns:1fr}h1{font-size:36px}.part-head h2{font-size:28px}}
+  .stat{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:18px 20px}
+  .stat .big{font-size:30px;font-family:var(--mono);color:var(--green)}
+  .stat .lbl{color:var(--dim);font-size:14.5px;margin-top:4px;line-height:1.5}
+  .pull{font-size:22px;line-height:1.45;color:#fff;border-left:3px solid var(--violet);
+    padding:6px 0 6px 22px;margin:34px 0}
+  .top{display:block;margin:30px 0 0;font-family:var(--mono);font-size:12px;color:var(--dim)}
+  footer{margin:90px 0 60px;padding-top:24px;border-top:1px solid var(--line);color:var(--dim);font-size:14px}
+</style>
+</head>
+<body>
+<header class="hero"><div class="wrap">
+  <p class="kicker">Datura · engine notes</p>
+  <h1>Inside Datura</h1>
+  <p class="lede">Datura draws worlds the way the flight sims of the early nineties did: not with triangles, but by firing a ray for every vertical strip of the screen. This is a walk through the whole thing, from the file on disk to the frame on screen, plus the little scheduler that makes it run on every core.</p>
+  <p class="meta">Datura is the engine. Voxtrot is the project it lives in.</p>
+</div></header>
+
+<div class="wrap">
+
+<nav class="toc">
+  <h4>Contents</h4>
+  <div class="cols">
+    <div>
+      <p class="grp">I · Where voxel worlds come from</p>
+      <ul>
+        <li><a href="#intro-idea">The idea in one sentence</a></li>
+        <li><a href="#intro-history">A short history</a></li>
+        <li><a href="#intro-limits">What the old way couldn't do</a></li>
+        <li><a href="#intro-datura">What Datura adds</a></li>
+      </ul>
+      <p class="grp">II · The .dtrt file format</p>
+      <ul>
+        <li><a href="#fmt-columns">A world of columns</a></li>
+        <li><a href="#fmt-authoring">Where the columns come from</a></li>
+        <li><a href="#fmt-catalogue">A shared catalogue of shapes</a></li>
+        <li><a href="#fmt-order">The order things are stored</a></li>
+        <li><a href="#fmt-zstd">Handing the rest to zstd</a></li>
+        <li><a href="#fmt-mip">Levels of detail, baked in</a></li>
+        <li><a href="#fmt-chunks">A catalogue of tiles</a></li>
+        <li><a href="#fmt-deal">Slow to save, quick to load</a></li>
+      </ul>
+    </div>
+    <div>
+      <p class="grp">III · The rendering pipeline</p>
+      <ul>
+        <li><a href="#pipe-frame">A frame, start to finish</a></li>
+        <li><a href="#pipe-rects">Output is a list of rectangles</a></li>
+        <li><a href="#pipe-ray">Inside a single ray</a></li>
+        <li><a href="#pipe-occlusion">Painting front to back</a></li>
+        <li><a href="#pipe-fusion">Merging the rectangles</a></li>
+        <li><a href="#pipe-lod">Cheating on distance</a></li>
+        <li><a href="#pipe-sprites">Sprites: a slot you fill</a></li>
+        <li><a href="#pipe-generic">The engine never touches the screen</a></li>
+      </ul>
+      <p class="grp">IV · The task system</p>
+      <ul>
+        <li><a href="#task-why">Why a scheduler at all</a></li>
+        <li><a href="#task-anatomy">Tasks and jobs</a></li>
+        <li><a href="#task-pool">The worker pool</a></li>
+        <li><a href="#task-pinned">Pinned work and the frame handoff</a></li>
+        <li><a href="#task-rule">The one rule you can't break</a></li>
+      </ul>
+    </div>
+  </div>
+</nav>
+
+<!-- =================== PART I =================== -->
+<div class="part-head" id="part-1">
+  <div class="pk">Part I</div>
+  <h2>Where voxel worlds come from</h2>
+</div>
+
+<h3 id="intro-idea">The idea in one sentence</h3>
+<p>For each vertical column of pixels on the screen, send one ray out across the world, and paint what it hits. That is the whole trick behind voxel-space rendering. There is no mesh, no triangle, no rasterizer in the usual sense. You march the ray forward in small steps, and at each step you look at the ground below it and figure out how tall the stuff there should appear. The result is a picture built out of vertical strips, one strip per screen column.</p>
+<p>It sounds almost too simple, and in a way it is. But that simplicity is exactly why it ran smoothly on machines from 1992, long before graphics cards could throw millions of textured triangles around.</p>
+
+<h3 id="intro-history">A short history</h3>
+<p>The technique is older than most people expect, and it had a good run before hardware 3D pushed it aside.</p>
+
+<div class="fig">
+<svg viewBox="0 0 760 210" font-family="monospace" font-size="11">
+  <line x1="30" y1="60" x2="730" y2="60" stroke="#2a323c" stroke-width="2"/>
+  <!-- ticks -->
+  <g fill="#c792ea">
+    <circle cx="70" cy="60" r="5"/><circle cx="250" cy="60" r="5"/><circle cx="330" cy="60" r="5"/><circle cx="470" cy="60" r="5"/><circle cx="600" cy="60" r="5"/><circle cx="700" cy="60" r="5"/>
+  </g>
+  <g font-size="13" fill="#ffcb6b" font-family="monospace">
+    <text x="70" y="44" text-anchor="middle">1992</text>
+    <text x="250" y="44" text-anchor="middle">1998</text>
+    <text x="330" y="44" text-anchor="middle">1999</text>
+    <text x="470" y="44" text-anchor="middle">~2001</text>
+    <text x="600" y="44" text-anchor="middle">2010s</text>
+    <text x="700" y="44" text-anchor="middle">2020</text>
+  </g>
+  <g font-size="10.5" fill="#e7ecf1">
+    <text x="70" y="88" text-anchor="middle">Comanche</text><text x="70" y="102" text-anchor="middle" fill="#9aa7b4">NovaLogic</text>
+    <text x="250" y="118" text-anchor="middle">Delta Force,</text><text x="250" y="132" text-anchor="middle">Vangers</text>
+    <text x="330" y="150" text-anchor="middle">Outcast</text><text x="330" y="164" text-anchor="middle" fill="#9aa7b4">Appeal</text>
+    <text x="470" y="88" text-anchor="middle" fill="#ff8080">GPUs take over</text>
+    <text x="600" y="118" text-anchor="middle" fill="#8ce99a">hobby &amp;</text><text x="600" y="132" text-anchor="middle" fill="#8ce99a">teaching revival</text>
+    <text x="700" y="150" text-anchor="middle">modern voxels</text><text x="700" y="164" text-anchor="middle" fill="#9aa7b4">(Teardown)</text>
+  </g>
+</svg>
+<div class="cap">Roughly a decade in the spotlight, a long quiet stretch, then a second life in tutorials and indie engines.</div>
+</div>
+
+<p><strong>1992, Comanche: Maximum Overkill.</strong> The helicopter sim from NovaLogic is the game that put the technique on the map. Its terrain engine, marketed as "Voxel Space", ray-cast a heightmap instead of drawing polygons, which is how it managed detailed, rolling landscapes on a plain PC. NovaLogic patented the rendering method, with the work credited to Kyle Freeman.</p>
+<p><strong>Through the late nineties</strong>, NovaLogic kept building on that engine. The <em>Comanche</em> sequels and then the <em>Delta Force</em> shooters (from 1998) all rendered their outdoor worlds this way. The same year, the Russian studio K-D Lab shipped <em>Vangers</em>, whose strange two-layer world also ran on a voxel heightmap.</p>
+<p><strong>1999, Outcast.</strong> The Belgian studio Appeal built one of the most ambitious examples: a full action-adventure whose landscapes were rendered on the CPU with voxel ray-casting, at a moment when 3D accelerator cards were already arriving. It looked great and it was heavy, which was the story of the technique in a nutshell.</p>
+<p><strong>Around 2001</strong>, cheap consumer GPUs made textured triangles fast and easy, and voxel-space terrain quietly left the mainstream. It never fully died, though. Sebastian Macke's widely read write-up reconstructed the algorithm for a new audience, Ken Silverman (of Build engine fame) kept building voxel renderers, and modern destruction games like <em>Teardown</em> (2020) carry the same core belief, that a world is best described as little blocks of matter rather than a shell of triangles.</p>
+
+<div class="gallery">
+  <figure>
+    <a href="https://en.wikipedia.org/wiki/Comanche:_Maximum_Overkill" target="_blank" rel="noopener">
+      <img src="https://upload.wikimedia.org/wikipedia/en/4/46/Comanche_1992.png" alt="Comanche: Maximum Overkill gameplay, 1992" loading="lazy">
+    </a>
+    <figcaption><b>Comanche</b> (1992)<br>NovaLogic · the first big showcase</figcaption>
+  </figure>
+  <figure>
+    <a href="https://en.wikipedia.org/wiki/Delta_Force_(video_game)" target="_blank" rel="noopener">
+      <img src="https://upload.wikimedia.org/wikipedia/en/8/8c/Delta_Force_screenshot.jpg" alt="Delta Force gameplay, 1998" loading="lazy">
+    </a>
+    <figcaption><b>Delta Force</b> (1998)<br>NovaLogic · same engine, evolved</figcaption>
+  </figure>
+  <figure>
+    <a href="https://en.wikipedia.org/wiki/Vangers" target="_blank" rel="noopener">
+      <img src="https://upload.wikimedia.org/wikipedia/en/2/27/Vangers02.jpg" alt="Vangers gameplay, 1998" loading="lazy">
+    </a>
+    <figcaption><b>Vangers</b> (1998)<br>K-D Lab · a two-layer voxel world</figcaption>
+  </figure>
+  <figure>
+    <a href="https://en.wikipedia.org/wiki/Outcast_(video_game)" target="_blank" rel="noopener">
+      <img src="https://upload.wikimedia.org/wikipedia/en/6/68/Outcast_screenshot.jpg" alt="Outcast gameplay, 1999" loading="lazy">
+    </a>
+    <figcaption><b>Outcast</b> (1999)<br>Appeal · voxels on the CPU</figcaption>
+  </figure>
+  <figure>
+    <a href="https://en.wikipedia.org/wiki/Teardown_(video_game)" target="_blank" rel="noopener">
+      <img src="https://upload.wikimedia.org/wikipedia/en/9/90/Teardown_screenshot.jpg" alt="Teardown gameplay, 2020" loading="lazy">
+    </a>
+    <figcaption><b>Teardown</b> (2020)<br>Tuxedo Labs · the modern strain</figcaption>
+  </figure>
+</div>
+<p class="srcnote">Screenshots and cover art belong to their respective publishers (NovaLogic, K-D Lab, Appeal, Tuxedo Labs). They are shown here only to illustrate the lineage, each linking to the Wikipedia article it comes from. Because they load from Wikimedia, this gallery needs an internet connection; the rest of the page works offline.</p>
+
+<h3 id="intro-limits">What the old way couldn't do</h3>
+<p>The classic engines, Comanche included, read a <strong>heightmap</strong>. One height and one color per cell of the ground. That is a single sheet of terrain, and its limit is baked into the data itself, not just the renderer: a cell can only ever be "ground, this tall". You cannot place anything above empty space. No overhangs, no bridges, no tunnels, no caves, no walls you can walk under. The color is flat too, a single value per cell smeared upward as the ground rises.</p>
+<p>The renderer leaned on that limit without saying so. If the ground is a single sheet, every screen column has exactly one boundary between solid and sky, so keeping track of what is already painted is trivial. You remember one horizon line and raise it as the ray goes.</p>
+
+<div class="fig">
+<svg viewBox="0 0 760 200" font-family="monospace" font-size="11">
+  <text x="10" y="16" fill="#9aa7b4">Classic heightmap: one sheet of ground</text>
+  <polygon points="20,175 20,120 70,95 120,110 170,72 235,100 330,86 350,120 350,175" fill="#2d3a2a" stroke="#8ce99a"/>
+  <text x="34" y="197" fill="#ff8080" font-size="10.5">nothing can sit above empty space</text>
+  <line x1="378" y1="10" x2="378" y2="192" stroke="#2a323c"/>
+  <text x="398" y="16" fill="#9aa7b4">Datura: a stack per cell, gaps allowed</text>
+  <rect x="418" y="118" width="26" height="57" fill="#2d3a2a" stroke="#8ce99a"/>
+  <rect x="418" y="94" width="26" height="24" fill="#3a2f1a" stroke="#ffcb6b"/>
+  <rect x="492" y="148" width="26" height="27" fill="#2d3a2a" stroke="#8ce99a"/>
+  <rect x="492" y="104" width="26" height="44" fill="none" stroke="#ff8080" stroke-dasharray="3 3"/>
+  <rect x="492" y="78" width="26" height="26" fill="#3d2a3d" stroke="#c792ea"/>
+  <text x="525" y="92" fill="#c792ea" font-size="10.5">roof</text>
+  <text x="525" y="130" fill="#ff8080" font-size="10.5">air</text>
+  <text x="525" y="168" fill="#8ce99a" font-size="10.5">floor</text>
+  <text x="398" y="197" fill="#8ce99a" font-size="10.5">overhangs, tunnels, many colors per column</text>
+</svg>
+<div class="cap">The difference is in the data model, not the drawing. A height becomes a stack, and the world gains a dimension it never had.</div>
+</div>
+
+<h3 id="intro-datura">What Datura adds</h3>
+<p>Datura keeps the one-ray-per-column skeleton and replaces the flat ground. A cell is no longer a height. It is a <strong>whole stack of colored blocks</strong>, with real empty space allowed between them. A single column can be floor, then air, then a ceiling. That is enough to build arches, tunnels, and buildings you can walk under.</p>
+<p>That one change ripples through everything else, and paying for it is what the rest of this document is about. In short:</p>
+<div class="grid2">
+  <div class="stat"><div class="lbl"><strong style="color:#fff">The file</strong> has to store a world of stacks compactly, and the answer is to notice how much of it repeats. See <a href="#part-2">Part II</a>.</div></div>
+  <div class="stat"><div class="lbl"><strong style="color:#fff">The renderer</strong> can no longer track one horizon per column, because a column now shows sky in more than one place. See <a href="#part-3">Part III</a>.</div></div>
+  <div class="stat"><div class="lbl"><strong style="color:#fff">The work</strong> is spread across every CPU core, since the rays never need to talk to each other. See <a href="#part-4">Part IV</a>.</div></div>
+  <div class="stat"><div class="lbl"><strong style="color:#fff">The detail</strong> fades gracefully with distance, thanks to a pyramid of coarser worlds precomputed once and stored in the file.</div></div>
+</div>
+
+<!-- =================== PART II =================== -->
+<div class="part-head" id="part-2">
+  <div class="pk">Part II</div>
+  <h2>The .dtrt file format</h2>
+</div>
+<p>Left raw, one Datura map would run to hundreds of megabytes. The <code>.dtrt</code> format ("Datura Terrain") brings that down sharply. Not with one clever compressor, but by first noticing how repetitive a world really is, and only then reaching for a general-purpose one.</p>
+
+<h3 id="fmt-columns">A world of columns</h3>
+<p>Every cell of the ground carries a column: a small stack of colored blocks. A block stores two things and nothing more, its <strong>color</strong> and its <strong>height</strong>. It does not even store its own altitude. A block's position is just the sum of everything beneath it in the stack. So a forty-metre wall of one color is not forty blocks, it is one block that happens to be forty tall. Uniform matter is nearly free to describe.</p>
+
+<div class="fig">
+<svg viewBox="0 0 740 190" font-family="monospace" font-size="12">
+  <text x="10" y="18" fill="#9aa7b4">One cell = one stack (read bottom to top)</text>
+  <rect x="60" y="148" width="70" height="28" fill="#2d3a2a" stroke="#8ce99a"/><text x="95" y="167" fill="#8ce99a" text-anchor="middle">rock ×30</text>
+  <rect x="60" y="120" width="70" height="28" fill="#3a2f1a" stroke="#ffcb6b"/><text x="95" y="139" fill="#ffcb6b" text-anchor="middle">dirt ×12</text>
+  <rect x="60" y="88" width="70" height="32" fill="#2d5a2f" stroke="#8ce99a"/><text x="95" y="108" fill="#8ce99a" text-anchor="middle">grass ×5</text>
+  <text x="60" y="62" fill="#5f6b78">each block: color + height, that is all</text>
+  <text x="235" y="105" fill="#57c7ff" font-size="20">→</text>
+  <text x="300" y="18" fill="#9aa7b4">a grid of these stacks is the terrain</text>
+  <g>
+    <rect x="300" y="120" width="18" height="56" fill="#2d3a2a" stroke="#2a323c"/><rect x="318" y="110" width="18" height="66" fill="#2d3a2a" stroke="#2a323c"/><rect x="336" y="118" width="18" height="58" fill="#2d3a2a" stroke="#2a323c"/>
+    <rect x="354" y="94" width="18" height="82" fill="#3d2a3d" stroke="#c792ea"/><rect x="372" y="70" width="18" height="106" fill="#3d2a3d" stroke="#c792ea"/><rect x="390" y="94" width="18" height="82" fill="#3d2a3d" stroke="#c792ea"/>
+    <rect x="408" y="120" width="18" height="56" fill="#2d3a2a" stroke="#2a323c"/><rect x="426" y="128" width="18" height="48" fill="#2d3a2a" stroke="#2a323c"/><rect x="444" y="122" width="18" height="54" fill="#2d3a2a" stroke="#2a323c"/><rect x="462" y="118" width="18" height="58" fill="#2d3a2a" stroke="#2a323c"/>
+  </g>
+  <text x="300" y="190" fill="#5f6b78">a wall (purple) is just a run of tall columns among flat ground</text>
+</svg>
+<div class="cap">A block only needs four bytes: three for color, one for height. That fixed, tiny size lets the format compare and match blocks quickly, which matters for the next step.</div>
+</div>
+
+<h3 id="fmt-authoring">Where the columns come from</h3>
+<p>There is more than one way to fill a map. Nothing stops you from placing the stacks <strong>by hand</strong>, column by column through the API, or from wiring up a dedicated voxel editor to author them directly. Both are perfectly valid, and for small or hand-tuned scenes they are the natural choice.</p>
+<p>The easiest path for a real, sizeable world, though, is to start from an ordinary 3D model, a mesh, and let a <strong>Blender plugin</strong> turn it into columns by <strong>surface voxelization</strong>. Every triangle of the mesh is sampled densely and stamped into whatever grid cells its surface passes through, and each voxel takes the color of the surface at that spot, read from the texture, the vertex colors, or the material.</p>
+
+<div class="fig">
+<svg viewBox="0 0 740 180" font-family="monospace" font-size="11">
+  <text x="10" y="16" fill="#9aa7b4">a mesh surface…</text>
+  <polyline points="30,140 120,70 210,110 300,50" fill="none" stroke="#c792ea" stroke-width="3"/>
+  <text x="120" y="160" fill="#5f6b78">triangles of a 3D model</text>
+  <text x="340" y="95" fill="#57c7ff" font-size="20">→</text>
+  <text x="400" y="16" fill="#9aa7b4">…stamped into the voxels it crosses</text>
+  <g stroke="#2a323c">
+    <rect x="410" y="130" width="20" height="20" fill="#2d3a2a"/><rect x="430" y="110" width="20" height="20" fill="#2d3a2a"/><rect x="450" y="110" width="20" height="20" fill="#2d3a2a"/><rect x="470" y="90" width="20" height="20" fill="#2d3a2a"/>
+    <rect x="490" y="90" width="20" height="20" fill="#2d3a2a"/><rect x="510" y="90" width="20" height="20" fill="#2d3a2a"/><rect x="530" y="70" width="20" height="20" fill="#2d3a2a"/><rect x="550" y="70" width="20" height="20" fill="#2d3a2a"/><rect x="570" y="50" width="20" height="20" fill="#2d3a2a"/>
+  </g>
+  <!-- floor fill under the surface -->
+  <g fill="#1d232b" stroke="#243019">
+    <rect x="410" y="150" width="20" height="16"/><rect x="430" y="130" width="20" height="36"/><rect x="450" y="130" width="20" height="36"/><rect x="470" y="110" width="20" height="56"/><rect x="490" y="110" width="20" height="56"/><rect x="510" y="110" width="20" height="56"/><rect x="530" y="90" width="20" height="76"/><rect x="550" y="90" width="20" height="76"/><rect x="570" y="70" width="20" height="96"/>
+  </g>
+  <text x="612" y="90" fill="#8ce99a" font-size="10">surface voxels</text>
+  <text x="612" y="150" fill="#5f6b78" font-size="10">optional floor fill</text>
+</svg>
+<div class="cap">The surface itself becomes voxels, so a wall keeps its per-height colors and a slope becomes a staircase of blocks. Underneath, the column can be filled solid down to the ground, or left hollow.</div>
+</div>
+
+<p>Two things make this a natural fit for hollow worlds. Because it follows the real surface rather than a top-down height, vertical walls keep their colors, and tunnels, overhangs, and thin shells survive. It even handles open, non-watertight meshes, the sort of hollow level shell you get when you import a shooter map like <em>dust2</em>, which a flat heightfield could never represent. And each column can either stay a hollow shell or be filled solid from its lowest surface down to the ground, so you get real footing while tunnels remain as air gaps between surfaces.</p>
+<p>Whatever ends up in a column is then run-length encoded back into the block stacks we started with. The artist works with a mesh; the format only ever sees columns.</p>
+
+<h3 id="fmt-catalogue">A shared catalogue of shapes</h3>
+<p>The format is built on one plain observation. A real terrain repeats itself constantly. Thousands of cells are the same flat ground, the exact same grass-over-dirt-over-rock stack. A wall is one tall column copied hundreds of times in a row. A cliff repeats its banding without end.</p>
+<p>So the format does not store each column's blocks on its own. It builds a single <strong>catalogue of shapes</strong>, one shared pool of blocks, arranged so that every column's stack appears inside it as a contiguous run. A column on disk is then just three small facts: which shape it is (a position in the catalogue), how many blocks that shape has, and the altitude the column sits at.</p>
+<p>That last fact is quietly useful. Because altitude is kept separate, two columns with the same shape at different heights still count as the same shape and share one catalogue entry. Shape and elevation are kept apart on purpose.</p>
+<p>Building the catalogue does two things at once:</p>
+
+<div class="fig">
+<svg viewBox="0 0 720 250" font-family="monospace" font-size="12">
+  <text x="10" y="18" fill="#9aa7b4">4 columns…</text>
+  <g font-size="11">
+    <text x="12" y="46" fill="#9aa7b4">A</text>
+    <rect x="30" y="34" width="38" height="18" fill="#3a2f1a" stroke="#ffcb6b"/><rect x="68" y="34" width="38" height="18" fill="#26364a" stroke="#57c7ff"/><rect x="106" y="34" width="38" height="18" fill="#2d3a2a" stroke="#8ce99a"/><rect x="144" y="34" width="38" height="18" fill="#3d2a3d" stroke="#c792ea"/>
+    <text x="12" y="76" fill="#9aa7b4">B</text>
+    <rect x="68" y="64" width="38" height="18" fill="#26364a" stroke="#57c7ff"/><rect x="106" y="64" width="38" height="18" fill="#2d3a2a" stroke="#8ce99a"/>
+    <text x="12" y="106" fill="#9aa7b4">C</text>
+    <rect x="30" y="94" width="38" height="18" fill="#3a2f1a" stroke="#ffcb6b"/><rect x="68" y="94" width="38" height="18" fill="#26364a" stroke="#57c7ff"/><rect x="106" y="94" width="38" height="18" fill="#2d3a2a" stroke="#8ce99a"/><rect x="144" y="94" width="38" height="18" fill="#3d2a3d" stroke="#c792ea"/>
+    <text x="12" y="136" fill="#9aa7b4">D</text>
+    <rect x="106" y="124" width="38" height="18" fill="#2d3a2a" stroke="#8ce99a"/><rect x="144" y="124" width="38" height="18" fill="#3d2a3d" stroke="#c792ea"/>
+  </g>
+  <text x="222" y="88" fill="#57c7ff" font-size="22">→</text>
+  <text x="290" y="18" fill="#9aa7b4">…one catalogue of 4 blocks</text>
+  <rect x="290" y="34" width="38" height="18" fill="#3a2f1a" stroke="#ffcb6b"/><rect x="328" y="34" width="38" height="18" fill="#26364a" stroke="#57c7ff"/><rect x="366" y="34" width="38" height="18" fill="#2d3a2a" stroke="#8ce99a"/><rect x="404" y="34" width="38" height="18" fill="#3d2a3d" stroke="#c792ea"/>
+  <g font-size="12">
+    <text x="290" y="94" fill="#8ce99a">A → the whole run (laid down first, it is longest)</text>
+    <text x="290" y="118" fill="#ffcb6b">C → identical to A, points at the same place</text>
+    <text x="290" y="142" fill="#57c7ff">B → a slice from the middle of A</text>
+    <text x="290" y="166" fill="#c792ea">D → the last two blocks of A</text>
+  </g>
+  <line x1="290" y1="188" x2="700" y2="188" stroke="#2a323c"/>
+  <text x="290" y="212" fill="#5f6b78">16 blocks of raw data become 4. Each column is now a</text>
+  <text x="290" y="230" fill="#5f6b78">(place, count, altitude) triple.</text>
+</svg>
+<div class="cap">Two savings in one pass. Identical columns collapse onto a single entry, and a short stack that is really a slice of a taller one just points into the middle of it. Laying the longest shapes down first lets the shorter ones be found nested inside.</div>
+</div>
+
+<h4>What it all costs in bytes</h4>
+<p>Both objects are kept deliberately tiny, because the whole format leans on comparing and matching them by the million. Small and fixed-size is what makes that fast.</p>
+<p>A <strong>block</strong> is four bytes. Three carry its color: rather than spend a full byte on each channel, red and green keep eight bits, blue makes do with six, and the two bits left over mark how see-through the block is. The fourth byte is its height. That is the entire block, and it is why a stack of them can be scanned and matched like a short string.</p>
+
+<table>
+  <thead><tr><th>Size</th><th>Block field</th><th>What it holds</th></tr></thead>
+  <tbody>
+    <tr><td>3 bytes</td><td>color</td><td>red 8 bits, green 8 bits, blue 6 bits, and 2 bits of see-through</td></tr>
+    <tr><td>1 byte</td><td>height</td><td>how many units tall the block stands</td></tr>
+  </tbody>
+</table>
+
+<p>A <strong>column's entry</strong> is eight bytes, the "(place, count, altitude)" triple made concrete: a four-byte position into the catalogue, a two-byte count of how many blocks the shape has, and a two-byte altitude. There are no coordinates in it, because a column's place on the grid is implied by where it lands in the z-order sequence.</p>
+
+<table>
+  <thead><tr><th>Size</th><th>Column field</th><th>What it holds</th></tr></thead>
+  <tbody>
+    <tr><td>4 bytes</td><td>place</td><td>where its shape starts in the shared catalogue</td></tr>
+    <tr><td>2 bytes</td><td>count</td><td>how many blocks that shape is</td></tr>
+    <tr><td>2 bytes</td><td>altitude</td><td>the height the whole column sits at</td></tr>
+  </tbody>
+</table>
+
+<div class="note">An entire cell of the world, everything that says where it stands and which shape it wears, fits in <strong>eight bytes</strong>. The matter itself is shared through the catalogue, so most cells add nothing beyond those eight, and a block never grows past four. That compactness is the point: it is what keeps a world-sized grid small in memory and quick to compare.</div>
+
+<h3 id="fmt-order">The order things are stored</h3>
+<p>A quick detour that pays off twice. In what order do you write the columns down? Row by row is the obvious choice, and the wrong one. Datura walks the grid along a <strong>space-filling curve</strong>, one that zig-zags so cells which are neighbors on the map end up neighbors in the file.</p>
+
+<div class="fig">
+<svg viewBox="0 0 700 210" font-family="monospace" font-size="11">
+  <text x="10" y="18" fill="#9aa7b4">row by row</text>
+  <g transform="translate(30,38)" stroke="#ff8080" stroke-width="1.6" fill="none" opacity=".9"><polyline points="0,0 120,0 0,40 120,40 0,80 120,80 0,120 120,120"/></g>
+  <text x="20" y="192" fill="#ff8080" font-size="10.5">a step "down" lands a whole map-width away in the file</text>
+  <text x="400" y="18" fill="#9aa7b4">space-filling (Z-order) curve</text>
+  <g transform="translate(420,38)" stroke="#57c7ff" stroke-width="1.6" fill="none"><polyline points="0,0 40,0 0,40 40,40 80,0 120,0 80,40 120,40 0,80 40,80 0,120 40,120 80,80 120,80 80,120 120,120"/></g>
+  <text x="400" y="192" fill="#57c7ff" font-size="10.5">map neighbors stay file neighbors</text>
+</svg>
+<div class="cap">Two payoffs. When repeated regions sit close together, the shared runs are easier to find. And when the renderer sweeps a ray across the world, the next cell it needs is usually already in cache. The file stores things in the exact order the renderer reads them.</div>
+</div>
+
+<h4>Why it matters: staying in cache</h4>
+<p>The second payoff is the one that shows up in the frame rate, and it is worth spelling out. A processor never fetches a single cell from memory; it pulls a whole <strong>cache line</strong>, a small contiguous block (64 bytes on x86, room for eight column entries), and keeps it in fast on-chip memory. Reaching for something already in that block is almost free. Reaching for something far away means a trip to main memory, and the processor stalls for a good while waiting on it. Doing that once per step, for millions of steps a frame, is the difference between smooth and unplayable.</p>
+<p>Now look at how a ray moves. It does not read the map in neat rows; it wanders across the grid in whatever direction the camera happens to face, and the cells it wants are 2D neighbors of each other. Store the map row by row and two cells that sit one above the other on the map land a full map-width apart in memory: a ray heading "north" jumps that far on every step, and almost every read is a cache miss.</p>
+<p>The z-order curve is chosen precisely to kill that. Because it keeps cells that are close on the map close in memory, a ray moving in any direction stays inside a small patch of memory for many steps at a time. One cache line brings in a little neighborhood, not a single cell, so most of the ray's next few reads are already waiting. And because the file is written in that same order, the renderer can also look a few steps ahead and ask the processor to start fetching the next patch while it finishes the current one, hiding the trips to memory that remain.</p>
+<div class="note">The nice part is that one decision serves two masters. The exact ordering that lets the compressor find repeated regions cheaply is also the ordering that keeps the renderer's reads in cache. The layout is friendly to the machine that writes the file and to the machine that reads it, for the same reason.</div>
+
+<h3 id="fmt-zstd">Handing the rest to zstd</h3>
+<p>After the catalogue trick, what is left is bookkeeping: for every cell, its three small facts, plus the catalogue itself. This goes to <strong>zstd</strong>, a mainstream compressor, with two deliberate choices.</p>
+<p>First, <strong>group like with like</strong>. Rather than writing each cell's three facts together, the format writes all the "place" numbers, then all the counts, then all the altitudes. Similar values now sit in long, dull runs, which is what a compressor eats through fastest. One of those streams gets an extra touch: it stores only the difference from the previous cell, so big numbers shrink to small ones and empty regions become long strings of zeros.</p>
+<p>Second, <strong>give it a long memory</strong>. The patterns in a terrain repeat across the whole map, so the same shape can reappear a hundred thousand entries later. zstd is told to keep a large window and to look far back for matches. That long-range matching is what turns map-scale repetition into map-scale savings.</p>
+<div class="warn"><strong>One counter-intuitive result.</strong> You might expect that splitting <em>everything</em> into like-with-like streams would help. For the block catalogue, it does the opposite. Blocks want to stay whole, four bytes each, because the compressor finds its best matches on repeated runs of whole blocks (the reused shapes). Chopping them into separate color and height streams roughly doubles the file's size. The tidy-looking optimization is a trap here, a small reminder of Knuth's warning that <strong>premature optimization is the root of all evil</strong>: the clever split had to be measured, not assumed, and the measurement said no.</div>
+
+<h3 id="fmt-mip">Levels of detail, baked in</h3>
+<p>A <code>.dtrt</code> does not store the terrain once. It stores it at every zoom level at the same time, a pyramid of steadily coarser copies. This is exactly <strong>mipmapping</strong>, the same idea graphics hardware has used on textures for decades: alongside the full-resolution image you keep a chain of pre-shrunk copies, each half the width and height of the one before, and at draw time you reach for whichever copy is closest to the size the thing is actually shown at. Datura applies that trick not to a texture but to a whole terrain. Each level up merges every 2 by 2 patch of columns into one, halving the resolution, down to a single column.</p>
+
+<div class="fig">
+  <img src="https://upload.wikimedia.org/wikipedia/commons/thumb/5/5c/MipMap_Example_STS101.jpg/500px-MipMap_Example_STS101.jpg"
+       alt="A photo stored with its chain of progressively half-sized mipmap copies"
+       loading="lazy"
+       style="display:block;max-width:440px;width:100%;margin:0 auto;border-radius:8px;border:1px solid var(--line);background:#0b0e12">
+  <div class="cap">Classic texture mipmapping: the full image is kept next to a chain of copies, each half the size of the last. A terrain pyramid is the same structure, one step of the chain per zoom level.</div>
+  <p class="srcnote"><a href="https://en.wikipedia.org/wiki/Mipmap" target="_blank" rel="noopener">source</a></p>
+</div>
+<p>Why keep all of them? Because a distant hill covers only a few pixels, and drawing its full detail is wasted effort. When a region is far enough, the renderer reads from a coarser level: fewer columns, fewer rectangles, and none of the shimmer you get from squeezing fine detail into too few pixels. Since the pyramid is built when the file is saved, it costs nothing at runtime.</p>
+<div class="note">The neat constraint is that heights are never rescaled. A coarse column stands for four fine ones horizontally, but it describes the same vertical silhouette. So the renderer's math is identical at every level. It simply samples fewer columns.</div>
+
+<h4>Merging four columns into one</h4>
+<p>This is subtler than averaging. The rule is <strong>"solid if any of the four is solid"</strong>, a union. Here is why it beats the tempting alternative of a majority vote, where a cell is solid only if at least two of the four agree.</p>
+<p>Picture a thin diagonal wall crossing a 2 by 2 patch. It clips only one or two of the four cells. Under a majority vote it loses and disappears, and because the pyramid is built level on level, that hole gets worse the farther you look, until distant walls are full of see-through gaps. The union never has that problem. If there is matter anywhere in the patch, the merged cell has matter, so thin things survive at every zoom.</p>
+
+<div class="fig">
+<svg viewBox="0 0 720 195" font-family="monospace" font-size="11">
+  <text x="10" y="16" fill="#9aa7b4">a thin wall clips one cell of a 2×2 patch</text>
+  <g transform="translate(20,28)">
+    <rect x="0" y="0" width="44" height="44" fill="#171b21" stroke="#2a323c"/><rect x="44" y="0" width="44" height="44" fill="#3a2f1a" stroke="#ffcb6b"/><rect x="0" y="44" width="44" height="44" fill="#171b21" stroke="#2a323c"/><rect x="44" y="44" width="44" height="44" fill="#171b21" stroke="#2a323c"/>
+    <text x="66" y="26" fill="#ffcb6b" text-anchor="middle" font-size="10">wall</text>
+  </g>
+  <text x="190" y="42" fill="#ff8080">majority vote →</text>
+  <g transform="translate(330,28)"><rect x="0" y="0" width="44" height="44" fill="#171b21" stroke="#ff8080"/><text x="22" y="26" fill="#ff8080" text-anchor="middle" font-size="10">gone</text></g>
+  <text x="400" y="42" fill="#ff8080" font-size="10">wall vanishes, holes grow with distance</text>
+  <text x="190" y="100" fill="#8ce99a">"solid if any" →</text>
+  <g transform="translate(330,86)"><rect x="0" y="0" width="44" height="44" fill="#3a2f1a" stroke="#8ce99a"/><text x="22" y="26" fill="#8ce99a" text-anchor="middle" font-size="10">wall</text></g>
+  <text x="400" y="100" fill="#8ce99a" font-size="10">wall kept, reads about a pixel wide, which is right for a LOD</text>
+  <text x="10" y="170" fill="#5f6b78">Occupancy is the thing to preserve going up the pyramid. Color is handled separately, with vivid</text>
+  <text x="10" y="186" fill="#5f6b78">high-contrast tones weighted to win, so a red marker does not wash out into grey stone.</text>
+</svg>
+<div class="cap">Merging by union keeps the world's structure at every zoom. A plain color average would blur a bright landmark into its surroundings, so vivid colors are given more weight in the merge.</div>
+</div>
+
+<h4>Simplifying a column by color</h4>
+<p>Deciding which heights are solid is only half of a merge. The other half is deciding how many blocks the merged column even needs. A naive merge would emit one block per unit of height, which is wasteful: a wall that shades almost imperceptibly from one green to the next does not need a separate block for every shade.</p>
+<p>So once the union has marked the solid heights, Datura walks the column from bottom to top and <strong>collapses neighboring blocks whose colors are close enough</strong> into a single taller one. "Close enough" is a tolerance on the color channels, and each run is anchored on its <em>first</em> block's color: the run keeps growing only while every new block stays within that tolerance of where the run started, not of its immediate neighbor. Anchoring on the first color is what stops a slow gradient from drifting a run arbitrarily far from where it began.</p>
+<p>The tolerance is not fixed. It <strong>widens the coarser the level of detail gets</strong>, doubling at each step up the pyramid. The finest levels keep only near-identical blocks together, so crisp vertical banding survives; the coarsest levels merge freely, because from far away a column is a sliver and a few tall blocks is all it will ever contribute. Fewer blocks means fewer rectangles to draw and a smaller file, and it dovetails with the renderer, which already re-fuses same-color neighbors as it paints.</p>
+
+<div class="fig">
+<svg viewBox="0 0 720 235" font-family="monospace" font-size="11">
+  <text x="10" y="16" fill="#9aa7b4">as voxelized: one thin block per height</text>
+  <!-- source column: 5 near-greens + 3 near-browns, each drawn as a separate thin block -->
+  <g stroke="#2a323c">
+    <rect x="70" y="34" width="70" height="15" fill="#2d5a2f"/>
+    <rect x="70" y="49" width="70" height="15" fill="#2f5c30"/>
+    <rect x="70" y="64" width="70" height="15" fill="#2c5b2e"/>
+    <rect x="70" y="79" width="70" height="15" fill="#305d31"/>
+    <rect x="70" y="94" width="70" height="15" fill="#2e5a2f"/>
+    <rect x="70" y="109" width="70" height="15" fill="#3a2f1a"/>
+    <rect x="70" y="124" width="70" height="15" fill="#3b311b"/>
+    <rect x="70" y="139" width="70" height="15" fill="#392e19"/>
+  </g>
+  <text x="150" y="72" fill="#5f6b78" font-size="10">≈ same green</text>
+  <text x="150" y="132" fill="#5f6b78" font-size="10">≈ same brown</text>
+
+  <text x="245" y="98" fill="#57c7ff" font-size="15">merge →</text>
+
+  <text x="360" y="16" fill="#9aa7b4">stored: one tall block per color run</text>
+  <rect x="420" y="34" width="70" height="75" fill="#2e5b2f" stroke="#8ce99a" stroke-width="2"/>
+  <text x="455" y="76" fill="#8ce99a" text-anchor="middle" font-size="10">green ×5</text>
+  <rect x="420" y="109" width="70" height="45" fill="#3a2f1a" stroke="#ffcb6b" stroke-width="2"/>
+  <text x="455" y="136" fill="#ffcb6b" text-anchor="middle" font-size="10">brown ×3</text>
+
+  <line x1="20" y1="178" x2="700" y2="178" stroke="#2a323c"/>
+  <text x="20" y="200" fill="#5f6b78">A run grows while each block stays within a tolerance of the run's FIRST color, so error can't drift.</text>
+  <text x="20" y="220" fill="#5f6b78">That tolerance doubles at every coarser level: 8 blocks here, maybe 1 by the time the column is a distant sliver.</text>
+</svg>
+<div class="cap">A shaded wall stored as many thin blocks collapses to a few tall ones. What counts as "the same color" widens with distance, so coarse levels simplify hardest while the finest level stays faithful.</div>
+</div>
+
+<h3 id="fmt-chunks">A catalogue of tiles</h3>
+<p>The catalogue of shapes shares the world's <em>matter</em>, but not its <em>bookkeeping</em>. Every cell still needs its own eight-byte entry saying which shape it wears and where it stands. Eight bytes is nothing, until you count the cells: an 8192 by 8192 world has 67 million of them, so the table of entries alone runs past half a gigabyte, held in memory the whole time the level is loaded. And most of those rows are identical, because a repeated region repeats its <em>entries</em>, not only its blocks.</p>
+<p>So Datura plays the very same trick a second time, one level up. It cuts the grid into <strong>16 by 16 tiles</strong> — <em>chunks</em> — and builds a shared catalogue of <em>distinct chunks</em>. A stretch of flat ground, a building copied down a street, a tiled floor: each such neighbourhood is stored once, and every place it appears just points at it. The catalogue of column shapes gets a bigger sibling above it, a catalogue of whole tiles.</p>
+
+<div class="fig">
+<svg viewBox="0 0 720 300" font-family="monospace" font-size="11">
+  <defs>
+    <pattern id="grid16" width="9" height="9" patternUnits="userSpaceOnUse">
+      <rect width="9" height="9" fill="none" stroke="#2a323c" stroke-width="0.6"/>
+    </pattern>
+  </defs>
+
+  <!-- Stage 1: chunk -->
+  <text x="20" y="24" fill="#c792ea">CHUNK</text>
+  <rect x="20" y="34" width="144" height="144" fill="url(#grid16)" stroke="#c792ea" stroke-width="1.5"/>
+  <rect x="47" y="61" width="9" height="9" fill="#3a2f1a"/>
+  <rect x="56" y="61" width="9" height="9" fill="#2d3a2a"/>
+  <rect x="101" y="97" width="9" height="9" fill="#26364a"/>
+  <rect x="74" y="133" width="9" height="9" fill="#3d2a3d"/>
+  <rect x="65" y="88" width="9" height="9" fill="#ffcb6b" stroke="#fff" stroke-width="0.9"/>
+  <text x="20" y="196" fill="#9aa7b4" font-size="10">16 × 16 = 256 columns</text>
+
+  <text x="176" y="110" fill="#57c7ff" font-size="18">→</text>
+  <text x="172" y="128" fill="#5f6b78" font-size="9">one cell</text>
+
+  <!-- Stage 2: column -->
+  <text x="300" y="24" fill="#57c7ff">COLUMN</text>
+  <g stroke="#2a323c">
+    <rect x="300" y="34" width="60" height="22" fill="#3d2a3d"/>
+    <rect x="300" y="56" width="60" height="22" fill="#2d3a2a"/>
+    <rect x="300" y="78" width="60" height="22" fill="#26364a"/>
+    <rect x="300" y="100" width="60" height="34" fill="#3a2f1a" stroke="#ffcb6b" stroke-width="1.6"/>
+    <rect x="300" y="134" width="60" height="44" fill="#2d3a2a"/>
+  </g>
+  <text x="300" y="196" fill="#9aa7b4" font-size="10">a stack of blocks</text>
+  <text x="368" y="121" fill="#ffcb6b" font-size="9">one block</text>
+
+  <text x="430" y="110" fill="#57c7ff" font-size="18">→</text>
+
+  <!-- Stage 3: block / voxel -->
+  <text x="470" y="24" fill="#ffcb6b">BLOCK (voxel)</text>
+  <rect x="470" y="34" width="120" height="90" fill="#3a2f1a" stroke="#ffcb6b" stroke-width="1.6"/>
+  <text x="530" y="84" fill="#fff" text-anchor="middle" font-size="12">4 bytes</text>
+  <g font-size="9">
+    <rect x="470" y="140" width="30" height="20" fill="#26364a" stroke="#57c7ff"/><text x="485" y="154" fill="#dfe7ef" text-anchor="middle">R</text>
+    <rect x="500" y="140" width="30" height="20" fill="#2d3a2a" stroke="#8ce99a"/><text x="515" y="154" fill="#dfe7ef" text-anchor="middle">G</text>
+    <rect x="530" y="140" width="30" height="20" fill="#3d2a3d" stroke="#c792ea"/><text x="545" y="154" fill="#dfe7ef" text-anchor="middle">B</text>
+    <rect x="560" y="140" width="30" height="20" fill="#2a323c" stroke="#9aa7b4"/><text x="575" y="154" fill="#dfe7ef" text-anchor="middle">h</text>
+  </g>
+  <text x="470" y="176" fill="#5f6b78" font-size="9">3 bytes colour + 1 byte height</text>
+
+  <line x1="20" y1="224" x2="700" y2="224" stroke="#2a323c"/>
+  <text x="20" y="248" fill="#5f6b78">Three nested levels of sharing: identical CHUNKS point at one catalogue entry, identical COLUMNS</text>
+  <text x="20" y="266" fill="#5f6b78">inside them share one run of blocks, and every BLOCK is the same tiny four-byte record.</text>
+</svg>
+<div class="cap">The containment pyramid: a chunk is 16×16 columns, a column is a stack of blocks, a block is four bytes. Each level is deduplicated against a shared catalogue of its own — tiles above, shapes below.</div>
+</div>
+
+<p>A tile reference is small, <strong>four bytes</strong>: three to name a chunk in the catalogue, and one for a per-tile base height. That last byte earns its keep exactly like a column's altitude did — two identical neighbourhoods sitting at different elevations are still the same chunk, sharing one entry and differing only by that base. Shape and elevation are kept apart at both levels.</p>
+<p>The tiles are written along the same z-order curve as everything else, so a whole 16-wide band of references lands in a couple of cache lines. When the renderer sweeps a ray across the world it stays inside one tile for about sixteen steps before it has to look up the next, so the extra indirection is one table read amortised over an entire crossing.</p>
+<p>The detail pyramid comes along for free. Every zoom level keeps its own small table of tile references, but they all draw from <strong>one shared chunk catalogue</strong>, so a coarse tile that happens to match a fine one is stored only once. And because a chunk already <em>is</em> a 16×16 tile, there is nothing to gain by shrinking the pyramid below a single chunk — Datura stops the levels there instead of baking coarser copies no ray will ever sample.</p>
+
+<div class="grid2">
+  <div class="stat"><div class="big">683 → 12 MB</div><div class="lbl">the resident column table of a repetitive 8192×8192 world, once identical 16×16 tiles collapse onto one catalogue entry. A varied, hand-built 2048² level saves less — roughly half.</div></div>
+  <div class="stat"><div class="big">1 in 16</div><div class="lbl">steps on which a ray has to re-read the tile table; the other fifteen reuse the chunk it is already standing inside.</div></div>
+</div>
+
+<div class="note">This is a memory win, not a file-size one — zstd already collapsed the repeated entries on disk. Keeping the world <em>deduplicated in memory</em> is what shrinks the live footprint, and it is the groundwork for streaming: a chunk is the natural unit to pull off disk only when it comes into view.</div>
+
+<h3 id="fmt-deal">Slow to save, quick to load</h3>
+<p>Step back and the whole format is one lopsided bargain. Saving a <code>.dtrt</code> does a lot of work: it dedupes and nests every column into a catalogue, groups the cells into a second catalogue of tiles, builds the full detail pyramid, regroups everything into tidy streams, and runs a strong compressor over the result. That takes real time.</p>
+<p>Loading does almost none of that. It decompresses, undoes the small difference-coding, checks the numbers for sanity, and points the renderer at the result. The terrain arrives in memory in exactly the layout the renderer wants, with nothing left to compute.</p>
+<p class="pull">All the effort is spent once, when the file is written. Loading a level is nearly free, and loading is the only part a player ever waits on.</p>
+<p>That is the format's whole philosophy. It is not organized around a fancy algorithm. It is organized around the data: a world repeats itself, it has natural levels of detail, and it will be read far more often than it is written. Everything else follows from taking those three facts seriously.</p>
+<a class="top" href="#part-1">↑ back to top</a>
+
+<!-- =================== PART III =================== -->
+<div class="part-head" id="part-3">
+  <div class="pk">Part III</div>
+  <h2>The rendering pipeline</h2>
+</div>
+<p>We have a world of hollow, multi-storey columns sitting in memory. Now it has to become a picture, one ray per screen column, fast enough to do sixty times a second.</p>
+
+<h3 id="pipe-frame">A frame, start to finish</h3>
+<p>Every frame runs the same short assembly line:</p>
+<ol>
+  <li><strong>Wipe the slate.</strong> Clear the depth record and the list of things to draw. The order matters: the wipe has to happen before the new frame starts filling anything in.</li>
+  <li><strong>Draw the terrain.</strong> The big stage. Cast every ray, note how far each pixel is, and pile up the rectangles.</li>
+  <li><strong>Drop in the sprites.</strong> Billboards such as characters and effects are placed and trimmed so the terrain correctly hides whatever is behind it.</li>
+  <li><strong>Cap it off</strong> with an end marker, and hand the finished list to whatever will display it.</li>
+</ol>
+<p>The terrain stage does nearly all of the work, so that is where we will stay. The rest is plumbing around it, and each stage can be swapped for your own.</p>
+
+<h3 id="pipe-rects">Output is a list of rectangles</h3>
+<p>Datura's renderer does not touch pixels. Its entire output is a list of instructions, and only one instruction really matters: fill this rectangle with this color. A rectangle knows its left and right screen columns, its top and bottom rows, and one flat color. There are a couple of housekeeping instructions as well (a skip-ahead, and a stop marker), but the picture is almost entirely filled rectangles.</p>
+<p>Because the world is made of flat-colored blocks, a solid rectangle is a very good fit for a block seen edge-on. Keeping the output as plain data, rather than a finished image, is also what lets the same engine feed a GPU, a software drawer, or a test with no screen at all. More on that at the end.</p>
+
+<h3 id="pipe-ray">Inside a single ray</h3>
+<p>Follow one ray as it marches away from the camera. At each step it lands on a cell, reads that cell's stack of blocks, and answers one question: how tall does this block look from here? The answer is just perspective. The farther something is, the smaller it looks, so a block's on-screen size shrinks in proportion to one over its distance. Near blocks tower, far blocks are slivers. Project the top and bottom of each block through that rule and you get the strip to paint.</p>
+
+<div class="fig">
+<svg viewBox="0 0 740 220" font-family="monospace" font-size="11">
+  <text x="10" y="16" fill="#9aa7b4">top-down: one ray per screen column</text>
+  <circle cx="55" cy="150" r="6" fill="#ffcb6b"/><text x="36" y="175" fill="#ffcb6b">you</text>
+  <g stroke="#57c7ff" opacity=".5"><line x1="55" y1="150" x2="290" y2="70"/><line x1="55" y1="150" x2="290" y2="105"/><line x1="55" y1="150" x2="290" y2="140"/><line x1="55" y1="150" x2="290" y2="175"/><line x1="55" y1="150" x2="290" y2="210"/></g>
+  <g fill="#8ce99a"><circle cx="110" cy="132" r="2.5"/><circle cx="150" cy="118" r="2.5"/><circle cx="190" cy="104" r="2.5"/><circle cx="230" cy="90" r="2.5"/></g>
+  <text x="90" y="205" fill="#5f6b78">steps grow with distance</text>
+
+  <text x="400" y="16" fill="#9aa7b4">side view: on-screen size ∝ 1 / distance</text>
+  <circle cx="410" cy="180" r="5" fill="#ffcb6b"/>
+  <line x1="410" y1="180" x2="720" y2="180" stroke="#2a323c" stroke-dasharray="4 4"/>
+  <rect x="520" y="110" width="20" height="70" fill="#3d2a3d" stroke="#c792ea"/><text x="530" y="197" fill="#c792ea" text-anchor="middle" font-size="10">near</text>
+  <rect x="660" y="145" width="20" height="35" fill="#3d2a3d" stroke="#c792ea"/><text x="670" y="197" fill="#c792ea" text-anchor="middle" font-size="10">far</text>
+  <line x1="410" y1="180" x2="520" y2="110" stroke="#57c7ff" opacity=".6"/>
+  <line x1="410" y1="180" x2="660" y2="145" stroke="#57c7ff" opacity=".6"/>
+</svg>
+</div>
+
+<p>A few smaller pieces sit around that core:</p>
+<div class="grid2">
+  <div class="stat"><div class="lbl"><strong style="color:#fff">Looking up and down</strong> is not a true rotation here, since that would break the column trick. Instead the horizon line slides up or down the screen. Tilting your head sideways is faked much the same way, by sliding each column a little more than its neighbor.</div></div>
+  <div class="stat"><div class="lbl"><strong style="color:#fff">Fisheye</strong> creeps in because rays near the edge of view travel farther for the same amount of "forward". A correction factor lets you dial the bulge from full fisheye down to perfectly flat.</div></div>
+</div>
+<p>One subtler problem comes straight out of the hollow worlds. The ray samples the ground in steps, and a surface that rears up steeply between two steps can leave a one-pixel seam you would see straight through. Datura closes those seams by remembering where each surface sat a step ago and pulling its bottom edge down to meet itself, without ever letting a ceiling leak down onto the floor beneath it.</p>
+
+<h3 id="pipe-occlusion">Painting front to back</h3>
+<p>Rays march from near to far, so the closest things are painted first. The ray needs to know which parts of its strip are still empty, and to stop once the strip is full. Paint has been laid, so there is no point drawing what is already hidden behind it.</p>
+<p>On the old voxel-space engines this was a single number, the horizon line. But a Datura column can have sky below an arch and sky above it, two separate empty bands with solid stone between them. So each ray carries a small <strong>list of empty bands</strong>. When an opaque block lands in a band, that band gets trimmed, or split in two, or removed.</p>
+
+<div class="fig">
+<svg viewBox="0 0 740 190" font-family="monospace" font-size="11">
+  <text x="20" y="40" fill="#5f6b78">start</text>
+  <rect x="80" y="24" width="40" height="140" fill="#171b21" stroke="#8ce99a"/>
+  <text x="100" y="100" fill="#8ce99a" text-anchor="middle" transform="rotate(-90 100 100)">1 empty band</text>
+  <text x="140" y="100" fill="#57c7ff" font-size="17">→</text>
+  <text x="176" y="18" fill="#5f6b78">a block lands in the middle</text>
+  <rect x="185" y="24" width="40" height="52" fill="#171b21" stroke="#8ce99a"/><rect x="185" y="76" width="40" height="40" fill="#3d2a3d" stroke="#c792ea"/><rect x="185" y="116" width="40" height="48" fill="#171b21" stroke="#8ce99a"/>
+  <text x="246" y="100" fill="#5f6b78">→ it splits into two bands</text>
+  <g font-size="12" fill="#9aa7b4">
+    <text x="470" y="44">when an opaque block meets a band:</text>
+    <text x="470" y="72" fill="#e7ecf1">fills it, band is gone</text>
+    <text x="470" y="96" fill="#e7ecf1">covers one end, band shrinks</text>
+    <text x="470" y="120" fill="#e7ecf1">sits in the middle, band splits</text>
+    <text x="470" y="150" fill="#5f6b78">no bands left, the ray stops early</text>
+  </g>
+</svg>
+<div class="cap">A see-through block paints its color but leaves the bands alone. Only a fully opaque one carves them up. The moment a ray's last band is gone, it quits, and the cheapest work is the work skipped.</div>
+</div>
+
+<div class="warn"><strong>There is a budget.</strong> A ray tracks only a handful of empty bands at once. Very hollow, spiky geometry can in theory produce more, and if it does, the extra bands are dropped, which shows up as the occasional dark speck near the top of a busy view. It is a deliberate trade: a small fixed cost per ray, and never chasing a runaway list.</div>
+
+<h4>See-through blocks</h4>
+<p>Not every block is solid. A block can be marked see-through, and the renderer treats it as a third thing, sitting between empty air and solid stone. It still paints its color onto the strip, but it does not close off the empty band it sits in. The ray carries on and paints whatever is behind it, layered under the tint. That is what lets you look through water, glass, or a coloured haze and still see the world beyond it, colored by it. Empty air is skipped outright, a see-through block adds color without blocking, and only a solid block both adds color and ends the view. How strongly the tint mixes with what is behind is carried in the block's own color and settled at the display step.</p>
+
+<p>Alongside the rectangles, the ray also records how far away each painted pixel is. The terrain does not need this, since it is already sorted near to far, but the sprites do. When a character is dropped into the scene, that depth record decides which of its pixels are behind a hill and should be hidden.</p>
+
+<h3 id="pipe-fusion">Merging the rectangles</h3>
+<p>Neighboring rays often paint the same strip: flat ground, open sky, a long unbroken wall. One rectangle per column for a field of grass would be silly, so as it goes Datura fuses rectangles two ways. It stretches one upward when the strip continues in the same color, and it stretches one sideways when the ray next door drew an identical strip.</p>
+
+<div class="fig">
+<svg viewBox="0 0 740 155" font-family="monospace" font-size="11">
+  <text x="10" y="16" fill="#9aa7b4">six columns of identical ground…</text>
+  <g><rect x="20" y="28" width="30" height="36" fill="#2d3a2a" stroke="#ff8080"/><rect x="50" y="28" width="30" height="36" fill="#2d3a2a" stroke="#ff8080"/><rect x="80" y="28" width="30" height="36" fill="#2d3a2a" stroke="#ff8080"/><rect x="110" y="28" width="30" height="36" fill="#2d3a2a" stroke="#ff8080"/><rect x="140" y="28" width="30" height="36" fill="#2d3a2a" stroke="#ff8080"/><rect x="170" y="28" width="30" height="36" fill="#2d3a2a" stroke="#ff8080"/></g>
+  <text x="360" y="50" fill="#57c7ff" font-size="15">→ becomes →</text>
+  <text x="10" y="102" fill="#9aa7b4">…one wide rectangle</text>
+  <rect x="20" y="112" width="180" height="36" fill="#2d3a2a" stroke="#8ce99a" stroke-width="2"/>
+</svg>
+<div class="cap">Fewer, bigger rectangles mean a shorter list and less for the display side to chew through. A flat horizon that could have cost a thousand rectangles collapses to a handful.</div>
+</div>
+
+<h3 id="pipe-lod">Cheating on distance</h3>
+<p>A hill on the horizon might cover ten pixels, so rendering every block in full detail is pure waste. Two cheats handle this. First, the terrain arrives pre-built at every zoom level (the pyramid from <a href="#fmt-mip">Part II</a>). Once a region is far enough that its detail would be finer than a single screen column, the ray reads a coarser level instead: fewer blocks to sift, fewer rectangles out, no shimmer. It can also take bigger strides through those coarse regions, so distant ground is cheaper to cross.</p>
+<p>Second, a cruder but cheaper trick: some rays are simply cut short in a regular pattern, and their unpainted far reaches are covered by the longer ray beside them. It is approximate, but at distance it holds up, and it is nearly free.</p>
+
+<h3 id="pipe-sprites">Sprites: a slot you fill yourself</h3>
+<p>The terrain is not the only thing in the world. There are characters, effects, pickups, anything that is not the ground. A second stage places these once the terrain has filled the frame, and it is more general than the word "sprite" usually implies. The stage never decides what a thing looks like. It solves a placement problem and then steps aside.</p>
+<p>For each sprite, from its position in the world, the engine works out four things: where its center lands on screen, how big it should be at that distance (one over distance again), the angle you are seeing it from, and how far away it is. It uses the same sliding horizon as the terrain, so the sprite stays planted on the ground when you look up or down. Anything behind you, too close, or past the view distance is dropped early. Then it calls a drawing function you supply, hands over that screen rectangle and those numbers, and lets your code decide what actually appears in the slot.</p>
+
+<div class="fig">
+<svg viewBox="0 0 740 215" font-family="monospace" font-size="11">
+  <text x="10" y="16" fill="#9aa7b4">the engine solves placement…</text>
+  <circle cx="55" cy="150" r="6" fill="#ffcb6b"/><text x="36" y="174" fill="#ffcb6b">you</text>
+  <line x1="55" y1="150" x2="250" y2="72" stroke="#57c7ff" opacity=".6"/>
+  <text x="150" y="98" fill="#57c7ff" transform="rotate(-21 150 98)">angle + distance</text>
+  <circle cx="250" cy="72" r="4" fill="#c792ea"/>
+  <text x="60" y="200" fill="#5f6b78">→ a screen rectangle, at the right size and depth</text>
+
+  <text x="400" y="16" fill="#9aa7b4">…your callback fills the slot</text>
+  <rect x="410" y="26" width="300" height="160" fill="#0b0e12" stroke="#2a323c"/>
+  <!-- the slot -->
+  <rect x="470" y="52" width="90" height="120" fill="none" stroke="#ffcb6b" stroke-dasharray="4 3"/>
+  <!-- a little 3D cube inside, to hint "even a live model" -->
+  <polygon points="495,150 495,110 525,110 525,150" fill="#3d2a3d" stroke="#c792ea"/>
+  <polygon points="495,110 508,96 538,96 525,110" fill="#4a3550" stroke="#c792ea"/>
+  <polygon points="525,110 538,96 538,136 525,150" fill="#2e2338" stroke="#c792ea"/>
+  <text x="515" y="168" fill="#ffcb6b" text-anchor="middle" font-size="9.5">the slot</text>
+  <!-- hill clipping the bottom -->
+  <polygon points="410,186 410,140 500,158 560,146 640,158 710,138 710,186" fill="#2d3a2a" stroke="#8ce99a"/>
+  <text x="602" y="176" fill="#8ce99a" font-size="10">hill (nearer)</text>
+  <text x="612" y="70" fill="#5f6b78" font-size="10">image?</text>
+  <text x="612" y="88" fill="#5f6b78" font-size="10">frames?</text>
+  <text x="612" y="106" fill="#5f6b78" font-size="10">3D model?</text>
+</svg>
+<div class="cap">The engine reserves a rectangle on screen at the correct size and depth. What goes in it is your call, and the terrain's depth record clips whatever you draw against the world.</div>
+</div>
+
+<h4>Whatever you like, in that slot</h4>
+<p>Because your callback owns the drawing, a "sprite" can be almost anything:</p>
+<ul>
+  <li>A <strong>flat image</strong> that ignores the angles entirely: a floating icon, a health bar, a puff of smoke.</li>
+  <li>A <strong>billboard</strong>, the classic case: a picture that always turns to face you, so a 2D image reads as a solid object from any side. This is just one thing you can do with the slot, not what the slot <em>is</em>.</li>
+  <li>A <strong>directional sprite</strong>, the trick from <em>Doom</em>: several pre-drawn frames, one per side, with the engine telling you which side you are looking at so you can pick the matching one. That angle is based on where you stand, not which way you face, so spinning on the spot does not flip the sprite. Walking around it does.</li>
+  <li>A <strong>live 3D model</strong>: since your callback knows the camera-relative angles and the exact screen rectangle, it can render a real polygonal model into the slot, turned to match your viewpoint, and drop it straight into the scene. A genuine 3D object standing in a world that has no triangles of its own.</li>
+</ul>
+<p>The engine does not know or care which of these it is. It reserves a slice of the screen at the right size and depth; your code paints whatever texture or content belongs there.</p>
+<p>Whatever you draw, one service comes for free. The sprite carries its own distance, and you get the terrain's depth record from front-to-back painting, so you can hide exactly the parts that sit behind a hill or a wall and show the rest. That per-pixel comparison is the entire reason the renderer recorded depth in the first place. Same pattern as everywhere else in Datura: it settles the where and the how-far, and leaves the actual drawing to code you can replace.</p>
+
+<h3 id="pipe-generic">The engine never touches the screen</h3>
+<p>Here is the part that surprises people. Datura's renderer never puts a pixel on a display. It produces that list of "fill this rectangle" instructions and stops. Turning the list into light is somebody else's job.</p>
+
+<div class="fig">
+<svg viewBox="0 0 740 150" font-family="monospace" font-size="11">
+  <defs><marker id="a3" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#57c7ff"/></marker></defs>
+  <rect x="20" y="50" width="180" height="50" rx="8" fill="#3d2a3d" stroke="#c792ea"/>
+  <text x="110" y="72" fill="#fff" text-anchor="middle">Datura</text><text x="110" y="90" fill="#5f6b78" text-anchor="middle" font-size="10">ray-cast the world</text>
+  <line x1="200" y1="75" x2="252" y2="75" stroke="#57c7ff" marker-end="url(#a3)"/>
+  <rect x="257" y="50" width="185" height="50" rx="8" fill="#0b0e12" stroke="#8ce99a"/>
+  <text x="349" y="72" fill="#8ce99a" text-anchor="middle" font-size="12">a list of rectangles</text><text x="349" y="90" fill="#5f6b78" text-anchor="middle" font-size="10">just data</text>
+  <line x1="442" y1="75" x2="494" y2="75" stroke="#57c7ff" marker-end="url(#a3)"/>
+  <g font-size="10.5">
+    <rect x="499" y="22" width="221" height="24" rx="6" fill="#1d232b" stroke="#2a323c"/><text x="609" y="38" fill="#e7ecf1" text-anchor="middle">a GPU, a 2D library…</text>
+    <rect x="499" y="52" width="221" height="24" rx="6" fill="#1d232b" stroke="#2a323c"/><text x="609" y="68" fill="#e7ecf1" text-anchor="middle">a software drawer</text>
+    <rect x="499" y="82" width="221" height="24" rx="6" fill="#1d232b" stroke="#2a323c"/><text x="609" y="98" fill="#e7ecf1" text-anchor="middle">a test that shows nothing</text>
+  </g>
+</svg>
+<div class="cap">The rectangles are in the engine's own coordinates. Scaling them to a window and turning them into real draw calls is left to the consumer, which is what keeps the engine portable.</div>
+</div>
+
+<p>A consumer walks the list and, for each "fill rectangle", draws a rectangle however it likes: as GPU geometry, as a blit, as a shape in a 2D toolkit. The demo bundled with Voxtrot happens to feed the list into a mainstream graphics library, but that is one choice among many. The same list would drive a hand-written GPU backend, a pure software renderer, or an offline image export for regression tests just as well.</p>
+<a class="top" href="#part-1">↑ back to top</a>
+
+<!-- =================== PART IV =================== -->
+<div class="part-head" id="part-4">
+  <div class="pk">Part IV</div>
+  <h2>The task system</h2>
+</div>
+<p>All of the above only reaches full speed if it runs on every core at once. Datura has a small scheduler for that, and the renderer is its heaviest user.</p>
+
+<h3 id="task-why">Why a scheduler at all</h3>
+<p>Casting one ray per screen column has a happy property: the rays do not need to talk to each other. Column 200 does not care what column 201 is doing. Work that splits cleanly like this is the easiest kind to parallelize, so the natural move is to hand each core a slice of the screen and let them all run at once.</p>
+<p>You could spawn threads by hand every frame, but creating and destroying threads is slow, and sixty frames a second is a lot of churn. Instead Datura keeps a pool of worker threads alive for the whole run and feeds them small units of work. That pool, and the bookkeeping around it, is the task system.</p>
+
+<h3 id="task-anatomy">Tasks and jobs</h3>
+<p>Two words do all the work here.</p>
+<p>A <strong>task</strong> is one unit of work: a function to run, plus a little context to run it on, plus a priority (normal or high). The context is deliberately tiny, just enough to hold a pointer or a couple of numbers, so a task is cheap to copy and to queue.</p>
+<p>A <strong>job</strong> is a group of tasks you submit together and want to track as a whole. Submitting a job hands back an id. Behind that id, the scheduler keeps two counters: how many of the job's tasks are still waiting, and how many are running right now. Every time a task finishes it ticks those counters down, and when both reach zero the job is done. At that moment anyone waiting on it is woken, and the job's record is thrown away.</p>
+<p>This is how the terrain renderer works. It splits the screen into slices, wraps them as one job, kicks it off, and then waits for that job to report done before moving on.</p>
+
+<h3 id="task-pool">The worker pool</h3>
+<p>The pool is a set of threads that live for the whole run. Each one loops forever doing the same thing: try to grab a task from the shared queue, and if there is nothing, go to sleep until someone signals that work has arrived. When a task shows up, whoever wakes first takes it. There is no fixed assignment of work to threads, so a core that finishes early just grabs the next task, and the load balances itself.</p>
+
+<div class="fig">
+<svg viewBox="0 0 740 240" font-family="monospace" font-size="11">
+  <text x="10" y="18" fill="#9aa7b4">submitting a job</text>
+  <rect x="20" y="30" width="150" height="40" rx="7" fill="#3d2a3d" stroke="#c792ea"/>
+  <text x="95" y="55" fill="#fff" text-anchor="middle">a job of N tasks</text>
+  <defs><marker id="t1" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#57c7ff"/></marker></defs>
+  <line x1="170" y1="50" x2="214" y2="50" stroke="#57c7ff" marker-end="url(#t1)"/>
+  <!-- pool queues -->
+  <rect x="220" y="26" width="200" height="26" rx="5" fill="#1d232b" stroke="#ffcb6b"/><text x="320" y="44" fill="#ffcb6b" text-anchor="middle">high-priority queue</text>
+  <rect x="220" y="58" width="200" height="26" rx="5" fill="#1d232b" stroke="#57c7ff"/><text x="320" y="76" fill="#57c7ff" text-anchor="middle">normal-priority queue</text>
+  <text x="222" y="102" fill="#5f6b78" font-size="10">shared pool: any worker may take from these</text>
+  <!-- workers -->
+  <g>
+    <line x1="420" y1="55" x2="470" y2="45" stroke="#57c7ff" marker-end="url(#t1)"/>
+    <line x1="420" y1="60" x2="470" y2="90" stroke="#57c7ff" marker-end="url(#t1)"/>
+    <line x1="420" y1="65" x2="470" y2="135" stroke="#57c7ff" marker-end="url(#t1)"/>
+    <rect x="475" y="30" width="120" height="26" rx="5" fill="#26364a" stroke="#57c7ff"/><text x="535" y="48" fill="#57c7ff" text-anchor="middle">worker 1</text>
+    <rect x="475" y="76" width="120" height="26" rx="5" fill="#26364a" stroke="#57c7ff"/><text x="535" y="94" fill="#57c7ff" text-anchor="middle">worker 2</text>
+    <rect x="475" y="122" width="120" height="26" rx="5" fill="#26364a" stroke="#57c7ff"/><text x="535" y="140" fill="#57c7ff" text-anchor="middle">worker 3</text>
+  </g>
+  <!-- job counter -->
+  <rect x="220" y="150" width="375" height="70" rx="7" fill="#0b0e12" stroke="#8ce99a"/>
+  <text x="235" y="174" fill="#8ce99a" font-size="11">job counter</text>
+  <text x="235" y="196" fill="#e7ecf1" font-size="11">waiting: N → 0    running: 0</text>
+  <text x="235" y="212" fill="#5f6b78" font-size="10">each finished task ticks it down; both at zero wakes the waiter</text>
+</svg>
+<div class="cap">High-priority work is always checked before normal work. Beyond that there is no schedule to speak of. Idle workers pull, busy ones do not, and the queue itself is lock-free so many threads can push and pull at once without blocking.</div>
+</div>
+
+<p>There is one nice touch for the thread that submits a job and then immediately waits on it, which is the common case for the renderer. Rather than submit everything and sit idle, that thread runs the job's first task itself, and only waits for the rest. The caller becomes a worker for the duration instead of doing nothing.</p>
+
+<h3 id="task-pinned">Pinned work and the frame handoff</h3>
+<p>Most tasks can run on any worker, but some need to run on a <strong>specific</strong> thread. The clearest example is the main thread, the one that owns the window and talks to the display. Work that has to happen there cannot be handed to a random worker.</p>
+<p>For that, each thread can have its own private queue. Tasks aimed at a particular thread go into its queue, and they sit there until that thread chooses to drain them, which it does at a set point each frame. This is also how the previous frame's leftover work is finished cleanly at the start of the next one, before anything gets wiped.</p>
+<p>Even resizing the pool uses this. You cannot ask a worker to shut down the very pool it is running in without tangling things up, so the resize is itself posted as a task to the main thread, which is not one of the workers and can safely tear the pool down and build it back.</p>
+
+<h3 id="task-rule">The one rule you can't break</h3>
+<p>There is a single sharp edge, and it follows directly from how the pieces fit. <strong>Never wait on a job whose tasks were pinned to your own thread's private queue.</strong></p>
+<p>The reason is short. A pinned task only runs when its thread stops to drain its queue. If that same thread instead sits and waits for the task to finish, the task never runs, because the thread is busy waiting instead of draining. The thread waits for work that only it can start, and it has stopped to wait. That is a deadlock, plain and simple. Pool tasks are fine to wait on, since other workers keep running them. Pinned tasks you must drain, not wait for.</p>
+<p class="pull">Pool work you can wait on. Pinned work you have to come back and run yourself.</p>
+
+<footer>
+  <p>Datura engine, in the Voxtrot project. Notes on the terrain format, the renderer, and the scheduler that ties them together.</p>
+  <a class="top" href="#part-1" style="margin-top:14px">↑ back to top</a>
+</footer>
+
+</div>
+</body>
+</html>
