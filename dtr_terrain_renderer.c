@@ -546,22 +546,28 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                                 nb_undrawn_sections = 0;
                         }
 
-                        // fill zbuffer section
+                        // fill zbuffer section, once per screen column this span covers:
+                        // width 1 normally, ray_thin_stride for a widened LOD survivor, so
+                        // sprites clip against the terrain correctly in the covered columns.
                         const uint32_t u_visible_start_pack = u_visible_start >> 1;
                         const uint32_t u_visible_end_pack = u_visible_end >> 1;
+                        const uint32_t zb_col_stride = (uint32_t)render_height >> 1;   // uint32 packs per column
+                        const uint32_t zb_span_cols = (uint32_t)ray_span_right - (uint32_t)i_ray;
+                        for (uint32_t zb_c = 0; zb_c < zb_span_cols; zb_c++)
                         {
+                            uint32_t* restrict zb32 = zbuffer32 + (size_t)zb_c * zb_col_stride;
                             uint32_t i_line = u_visible_start_pack;
                             // AVX2: 8 packs = 16 zbuffer entries per store (unaligned; base
-                            // alignment of zbuffer32 is not guaranteed). Scalar tail finishes
+                            // alignment of zb32 is not guaranteed). Scalar tail finishes
                             // the < 8 remaining packs, preserving the original inclusive bound.
                             for (; i_line + 8u <= u_visible_end_pack + 1u; i_line += 8u)
-                                _mm256_storeu_si256((__m256i*)(zbuffer32 + i_line), zbuffer_distance_pack256);
+                                _mm256_storeu_si256((__m256i*)(zb32 + i_line), zbuffer_distance_pack256);
                             for (; i_line <= u_visible_end_pack; ++i_line)
-                                zbuffer32[i_line] = zbuffer_distance_pack32;
+                                zb32[i_line] = zbuffer_distance_pack32;
+                            // if odd count (last 16-bit entry, addressed within THIS column)
+                            if (u_visible_end & 1)
+                                ((zbuffer16_t*)zb32)[u_visible_end - 1] = zbuffer_distance;
                         }
-                        // if odd count
-                        if (u_visible_end & 1)
-                            zbuffer[u_visible_end - 1] = zbuffer_distance;
 
 
                         // Vertical merge: extend the last one/two commands of THIS ray
@@ -570,8 +576,15 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                         {
                             DTR_DrawCommand* const p_n_1 = p_current_draw_command - 1;
                             DTR_DrawCommand* const p_n_2 = p_current_draw_command - 2;
-                            const _Bool same_color_as_n_1 = p_n_1->filled_rect.color.rgba == cmd.filled_rect.color.rgba;
-                            const _Bool same_color_as_n_2 = p_n_2->filled_rect.color.rgba == cmd.filled_rect.color.rgba;
+                            // Same colour AND same horizontal extent: a widened LOD
+                            // survivor must not merge into a narrower neighbour (or vice
+                            // versa) across a thinning-band boundary, which would drop the
+                            // wider coverage. With thinning off, right is always i_ray+1 so
+                            // this is a no-op.
+                            const _Bool same_color_as_n_1 = p_n_1->filled_rect.color.rgba == cmd.filled_rect.color.rgba
+                                                          && p_n_1->filled_rect.right == cmd.filled_rect.right;
+                            const _Bool same_color_as_n_2 = p_n_2->filled_rect.color.rgba == cmd.filled_rect.color.rgba
+                                                          && p_n_2->filled_rect.right == cmd.filled_rect.right;
 
                             if (same_color_as_n_1)
                             {
