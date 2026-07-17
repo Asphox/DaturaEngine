@@ -520,9 +520,9 @@ int main(int argc, char** argv)
     // exclusivement depuis map.dtrt (generee via l'argument --generate_map).
     DTR_TerrainMapVoxel terrain_map = {};
     {
-        //const dtrt_result load_result = dtrt_load("dust4x.dtrt", &terrain_map);
+        const dtrt_result load_result = dtrt_load("dust4x.dtrt", &terrain_map);
         // v4 format only: re-export legacy v3 maps (dust*/rift) before loading them.
-        const dtrt_result load_result = dtrt_load("map.dtrt", &terrain_map);
+        //const dtrt_result load_result = dtrt_load("map.dtrt", &terrain_map);
         if (load_result != DTRT_OK)
         {
             std::cerr << "Impossible de charger dust2.dtrt (code " << (int)load_result
@@ -615,6 +615,8 @@ int main(int argc, char** argv)
                 case sf::Keyboard::Scan::Space: s_debug_slowmo = !s_debug_slowmo; s_debug_reveal = 0; break;
                 case sf::Keyboard::Scan::H: s_debug_reveal_step = (s_debug_reveal_step > 1) ? s_debug_reveal_step / 2 : 1; break; // plus lent
                 case sf::Keyboard::Scan::J: s_debug_reveal_step *= 2; break;                                                     // plus rapide
+                case sf::Keyboard::Scan::L: camera->lod_force = 1; std::cout << "ray-count LOD: ON" << std::endl; break;         // L = activer le LOD par raréfaction de rayons
+                case sf::Keyboard::Scan::K: camera->lod_force = 0; std::cout << "ray-count LOD: OFF" << std::endl; break;        // K = désactiver
                 default:
                     break;
                 }

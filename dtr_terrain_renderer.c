@@ -255,10 +255,22 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
         const uint32_t ray_start_offset_in_zbuffer = i_ray * render_height;
         const uint32_t ray_start_offset_in_zbuffer_n2 = ray_start_offset_in_zbuffer >> 1; // divided by to for filling zbuffer by 32 bits packs
 
-        // with a non-zero vanishing force for the terrain renderer, some rays are shorter than others, and so the non-painted zone of the ray is painted by the previous longer ray.
-        // acts like a very simplified LOD mechanism => but it works !
-        const int8_t current_ray_force_vanished = camera_terrain_force_ray_vanished == 0 ? 0 : (camera_terrain_force_ray_vanished - abs(((int16_t)(i_ray % (camera_terrain_force_ray_vanished * 2))) - camera_terrain_force_ray_vanished));
-        const float current_ray_max_distance = camera->render_distance / (1 << current_ray_force_vanished);
+        // Ray-count LOD (toggle: camera->lod_force != 0). Past the distance where mip
+        // level L begins, only 1 column in 2^(L-1) keeps marching -- the survivors are
+        // the columns divisible by 2^(L-1) -- and each survivor widens its far
+        // rectangles to cover the columns that stopped (see filled_rect.right below).
+        // Driven by the same mip-switch thresholds as the depth LOD, so there is no
+        // separate tuning value; lod_force is now just on/off.
+        const _Bool ray_thinning = (camera_terrain_force_ray_vanished != 0) && (mip_max_level > 0);
+        float current_ray_max_distance = camera->render_distance;
+        if (ray_thinning)
+        {
+            // Largest mip level this column survives: the L with (i_ray % 2^(L-1)) == 0.
+            // _tzcnt_u32(0) == 32, so column 0 survives every level (never cut).
+            const uint32_t survived_level = _tzcnt_u32((uint32_t)i_ray) + 1u;
+            if (survived_level < (uint32_t)mip_max_level)
+                current_ray_max_distance = dtr_fast_fminf(current_ray_max_distance, mip_switch_distance[survived_level + 1u]);
+        }
 
         uint8_t nb_undrawn_sections = 1;
         undrawn_sections[0].height_start = 0.0f;
@@ -317,6 +329,8 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
         DTR_TerrainVoxelColumn* prefetched_voxel_column[DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE] = { 0 };
         // Chunk base height per prefetched slot: absolute height_offset = base + column.height_offset.
         int16_t prefetched_chunk_base[DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE] = { 0 };
+        // Mip level per prefetched slot (used by ray-count LOD to widen a survivor's far rects).
+        uint8_t prefetched_level[DTR_TERRAIN_RENDERER_PREFETCH_COLUMN_DATA_DISTANCE] = { 0 };
 
         // The prefetch frontier marches with a level-dependent step (2^level): coarser
         // mip levels far from the camera advance faster (the performance win). The
@@ -342,6 +356,7 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                 dtr_fast_pmod2p(rx >> lvl, heightmap_width_i >> lvl),
                 dtr_fast_pmod2p(ry >> lvl, heightmap_height_i >> lvl), &cbase);
             prefetched_chunk_base[i] = (int16_t)cbase;
+            prefetched_level[i] = (uint8_t)lvl;
             _mm_prefetch((const char*)(prefetched_voxel_column[i]), _MM_HINT_T0);
             prefetch_frontier_distance += (float)(1u << lvl);
         }
@@ -374,6 +389,20 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
             const DTR_TerrainVoxelColumn current_voxel_column = *prefetched_voxel_column[current_info_index];
             const float current_column_height_offset =
                 (float)((int32_t)prefetched_chunk_base[current_info_index] + (int32_t)current_voxel_column.height_offset);
+            // Ray-count LOD: a survivor at mip level L covers 2^(L-1) screen columns
+            // (the columns that stopped before this band). Captured before the refill
+            // below overwrites this slot's level. Levels 0/1 keep the normal width 1.
+            int16_t ray_span_right = (int16_t)(i_ray + 1);
+            if (ray_thinning)
+            {
+                const uint8_t step_level = prefetched_level[current_info_index];
+                if (step_level >= 2)
+                {
+                    uint32_t r = (uint32_t)i_ray + (1u << (step_level - 1));
+                    if (r > (uint32_t)render_width) r = render_width;
+                    ray_span_right = (int16_t)r;
+                }
+            }
             current_distance = prefetched_distance[current_info_index];
             u_current_distance = dtr_fast_pf_to_u32(current_distance);
 
@@ -396,6 +425,7 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                 dtr_fast_pmod2p(ray_x_i >> refill_lvl, heightmap_width_i >> refill_lvl),
                 dtr_fast_pmod2p(ray_y_i >> refill_lvl, heightmap_height_i >> refill_lvl), &refill_cbase);
             prefetched_chunk_base[current_info_index] = (int16_t)refill_cbase;
+            prefetched_level[current_info_index] = (uint8_t)refill_lvl;
             _mm_prefetch((const char*)(prefetched_voxel_column[current_info_index]), _MM_HINT_T0);
             prefetch_frontier_distance += (float)(1u << refill_lvl);
 
@@ -464,7 +494,7 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                         DTR_DrawCommand cmd;
                         cmd.type = DTR_DCT_FILLED_RECT;
                         cmd.filled_rect.left = i_ray;
-                        cmd.filled_rect.right = i_ray + 1;
+                        cmd.filled_rect.right = ray_span_right;
                         cmd.filled_rect.bot = u_visible_start;
                         cmd.filled_rect.top = u_visible_end;
                         cmd.filled_rect.color = dtr_color_rgba8862_to_rgba8888(p_current_voxel->color);
