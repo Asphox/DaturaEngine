@@ -681,7 +681,54 @@
 
 <h3 id="pipe-lod">Cheating on distance</h3>
 <p>A hill on the horizon might cover ten pixels, so rendering every block in full detail is pure waste. Two cheats handle this. First, the terrain arrives pre-built at every zoom level (the pyramid from <a href="#fmt-mip">Part II</a>). Once a region is far enough that its detail would be finer than a single screen column, the ray reads a coarser level instead: fewer blocks to sift, fewer rectangles out, no shimmer. It can also take bigger strides through those coarse regions, so distant ground is cheaper to cross.</p>
-<p>Second, a cruder but cheaper trick: some rays are simply cut short in a regular pattern, and their unpainted far reaches are covered by the longer ray beside them. It is approximate, but at distance it holds up, and it is nearly free.</p>
+<p>Second, in that same far field the renderer casts <strong>fewer rays</strong>. Ray spacing and mip-texel size both grow with distance at the same rate, so once a coarse level takes over there is only a small, roughly constant surplus of rays per texel. Past a threshold the renderer keeps just one screen column in <em>N</em> and stops the others; each surviving ray widens its far rectangles to paint over the columns that stopped. About half the distant rays vanish for almost no visible change.</p>
+<p>The subtlety is that <em>N</em> must be a <strong>constant</strong>, not grow with the zoom level. Because that surplus of rays per texel stays roughly fixed with distance, dropping ever more the further you look — one in two, then one in four, then one in eight — discards real detail and makes distant ground crawl and shimmer as the camera moves. A fixed stride, matched to how much the far field is oversampled, keeps about one ray per texel at every distance, so it holds still. That stride follows the mipmap aggressiveness (two, by default).</p>
+
+<div class="fig">
+<svg viewBox="0 0 720 300" font-family="monospace" font-size="12">
+  <!-- LOD band lines (distance increases to the right) -->
+  <line x1="200" y1="42" x2="200" y2="276" stroke="#2a323c" stroke-dasharray="4 4"/>
+  <line x1="360" y1="34" x2="360" y2="286" stroke="#c792ea" stroke-dasharray="5 4" stroke-width="1.4"/>
+  <line x1="520" y1="42" x2="520" y2="276" stroke="#2a323c" stroke-dasharray="4 4"/>
+  <text x="200" y="32" fill="#5f6b78" text-anchor="middle" font-size="10">mip L1</text>
+  <text x="360" y="24" fill="#c792ea" text-anchor="middle" font-size="10">mip L2 — thinning line</text>
+  <text x="520" y="32" fill="#5f6b78" text-anchor="middle" font-size="10">mip L3</text>
+
+  <!-- camera -->
+  <path d="M26,138 L48,150 L26,162 Z" fill="#8ce99a"/>
+  <text x="8" y="182" fill="#9aa7b4" font-size="10">camera</text>
+
+  <!-- kept rays (survive to full distance) -->
+  <g stroke="#57c7ff" stroke-width="1.5">
+    <line x1="44" y1="150" x2="680" y2="30"/>
+    <line x1="44" y1="150" x2="680" y2="90"/>
+    <line x1="44" y1="150" x2="680" y2="150"/>
+    <line x1="44" y1="150" x2="680" y2="210"/>
+    <line x1="44" y1="150" x2="680" y2="270"/>
+  </g>
+
+  <!-- dropped rays (stop at the thinning line) -->
+  <g stroke="#ff8080" stroke-width="1.3">
+    <line x1="44" y1="150" x2="360" y2="105"/>
+    <line x1="44" y1="150" x2="360" y2="135"/>
+    <line x1="44" y1="150" x2="360" y2="165"/>
+    <line x1="44" y1="150" x2="360" y2="195"/>
+  </g>
+  <g stroke="#ff8080" stroke-width="1.2">
+    <path d="M355,100 l10,10 M365,100 l-10,10"/>
+    <path d="M355,130 l10,10 M365,130 l-10,10"/>
+    <path d="M355,160 l10,10 M365,160 l-10,10"/>
+    <path d="M355,190 l10,10 M365,190 l-10,10"/>
+  </g>
+
+  <!-- legend -->
+  <line x1="392" y1="258" x2="420" y2="258" stroke="#57c7ff" stroke-width="1.5"/>
+  <text x="426" y="262" fill="#9aa7b4" font-size="10">ray kept — widens to cover its stopped neighbours</text>
+  <line x1="392" y1="276" x2="420" y2="276" stroke="#ff8080" stroke-width="1.3"/>
+  <text x="426" y="280" fill="#9aa7b4" font-size="10">ray stopped past the thinning line</text>
+</svg>
+<div class="cap">Top-down view of a frame's rays. Near the camera every screen column casts a full ray; past the distance where a coarser mip level takes over (the thinning line), only one ray in N keeps going and the rest stop. Each survivor widens its far rectangles to cover the columns that dropped. N is a small constant (2 here), not growing with distance — that is what keeps the far field from shimmering.</div>
+</div>
 
 <h3 id="pipe-sprites">Sprites: a slot you fill yourself</h3>
 <p>The terrain is not the only thing in the world. There are characters, effects, pickups, anything that is not the ground. A second stage places these once the terrain has filled the frame, and it is more general than the word "sprite" usually implies. The stage never decides what a thing looks like. It solves a placement problem and then steps aside.</p>
