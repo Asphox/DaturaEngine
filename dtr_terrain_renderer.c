@@ -223,7 +223,22 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
     const float x_angle_yscreen_offset_first_column = -render_height * camera_x_angle_tan / 2.0f;
     const float x_angle_yscreen_offset_increment_column = render_height * camera_x_angle_tan / render_width;
 
+    // Ray-count LOD (toggle: camera->lod_force != 0). Beyond ray_thin_start_level, keep
+    // only 1 column in ray_thin_stride and let each survivor widen its far rects to
+    // cover the columns that stopped. The stride is a CONSTANT ~= the oversampling ratio
+    // (mipmap_aggressiveness), NOT 2^(level-1): rays-per-texel stays roughly constant with
+    // distance (both ray spacing and texel size scale with d), so a per-level doubling
+    // stride throws away far more than the redundancy and shimmers hard when moving.
     const uint8_t camera_terrain_force_ray_vanished = camera->lod_force;
+    const uint8_t ray_thin_start_level = 2u;
+    uint32_t ray_thin_stride = 1u;
+    if (camera_terrain_force_ray_vanished != 0 && mip_max_level >= ray_thin_start_level)
+    {
+        // Largest power of two <= mipmap_aggressiveness (capped), i.e. how many rays are
+        // redundant per texel. agg <= 1 -> stride 1 -> thinning effectively off.
+        while ((ray_thin_stride << 1) <= 8u && (float)(ray_thin_stride << 1) <= camera->mipmap_aggressiveness)
+            ray_thin_stride <<= 1;
+    }
     // undrawn sections array
     DTR_ColumnSection undrawn_sections[DTR_TERRAIN_RENDERER_MAX_UNDRAWN_SECTION_BY_RAY];
 
@@ -255,22 +270,13 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
         const uint32_t ray_start_offset_in_zbuffer = i_ray * render_height;
         const uint32_t ray_start_offset_in_zbuffer_n2 = ray_start_offset_in_zbuffer >> 1; // divided by to for filling zbuffer by 32 bits packs
 
-        // Ray-count LOD (toggle: camera->lod_force != 0). Past the distance where mip
-        // level L begins, only 1 column in 2^(L-1) keeps marching -- the survivors are
-        // the columns divisible by 2^(L-1) -- and each survivor widens its far
-        // rectangles to cover the columns that stopped (see filled_rect.right below).
-        // Driven by the same mip-switch thresholds as the depth LOD, so there is no
-        // separate tuning value; lod_force is now just on/off.
-        const _Bool ray_thinning = (camera_terrain_force_ray_vanished != 0) && (mip_max_level > 0);
+        // Ray-count LOD: non-survivor columns (not a multiple of ray_thin_stride) stop
+        // where the thinning band begins; survivors run full distance and widen their
+        // far rects (below) to cover them. Constant stride -> ~1 ray per texel at every
+        // band, so it does not shimmer the way a per-level doubling stride would.
         float current_ray_max_distance = camera->render_distance;
-        if (ray_thinning)
-        {
-            // Largest mip level this column survives: the L with (i_ray % 2^(L-1)) == 0.
-            // _tzcnt_u32(0) == 32, so column 0 survives every level (never cut).
-            const uint32_t survived_level = _tzcnt_u32((uint32_t)i_ray) + 1u;
-            if (survived_level < (uint32_t)mip_max_level)
-                current_ray_max_distance = dtr_fast_fminf(current_ray_max_distance, mip_switch_distance[survived_level + 1u]);
-        }
+        if (ray_thin_stride > 1u && (i_ray & (ray_thin_stride - 1u)) != 0u)
+            current_ray_max_distance = dtr_fast_fminf(current_ray_max_distance, mip_switch_distance[ray_thin_start_level]);
 
         uint8_t nb_undrawn_sections = 1;
         undrawn_sections[0].height_start = 0.0f;
@@ -389,19 +395,15 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
             const DTR_TerrainVoxelColumn current_voxel_column = *prefetched_voxel_column[current_info_index];
             const float current_column_height_offset =
                 (float)((int32_t)prefetched_chunk_base[current_info_index] + (int32_t)current_voxel_column.height_offset);
-            // Ray-count LOD: a survivor at mip level L covers 2^(L-1) screen columns
-            // (the columns that stopped before this band). Captured before the refill
-            // below overwrites this slot's level. Levels 0/1 keep the normal width 1.
+            // Ray-count LOD: in the thinning band a survivor covers ray_thin_stride
+            // screen columns (the ones that stopped). Read the slot's level before the
+            // refill below overwrites it. Near bands keep the normal width 1.
             int16_t ray_span_right = (int16_t)(i_ray + 1);
-            if (ray_thinning)
+            if (ray_thin_stride > 1u && prefetched_level[current_info_index] >= ray_thin_start_level)
             {
-                const uint8_t step_level = prefetched_level[current_info_index];
-                if (step_level >= 2)
-                {
-                    uint32_t r = (uint32_t)i_ray + (1u << (step_level - 1));
-                    if (r > (uint32_t)render_width) r = render_width;
-                    ray_span_right = (int16_t)r;
-                }
+                uint32_t r = (uint32_t)i_ray + ray_thin_stride;
+                if (r > (uint32_t)render_width) r = render_width;
+                ray_span_right = (int16_t)r;
             }
             current_distance = prefetched_distance[current_info_index];
             u_current_distance = dtr_fast_pf_to_u32(current_distance);
