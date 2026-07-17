@@ -566,7 +566,6 @@ int main(int argc, char** argv)
     camera->fov = 3.1415f / 2.5f;
     camera->mipmap_aggressiveness = 2.0f;   // defaut (= touche 3) : bon compromis // 0 = off, 1 = neutre, >1 = plus tot
     camera->fisheye_factor = 1.0f;
-    camera->lod_force = 0;
     camera->aspect_ratio = (float)render_width / (float)render_height;
 
     intptr_t current_worker_count = std::thread::hardware_concurrency();
@@ -615,8 +614,6 @@ int main(int argc, char** argv)
                 case sf::Keyboard::Scan::Space: s_debug_slowmo = !s_debug_slowmo; s_debug_reveal = 0; break;
                 case sf::Keyboard::Scan::H: s_debug_reveal_step = (s_debug_reveal_step > 1) ? s_debug_reveal_step / 2 : 1; break; // plus lent
                 case sf::Keyboard::Scan::J: s_debug_reveal_step *= 2; break;                                                     // plus rapide
-                case sf::Keyboard::Scan::L: camera->lod_force = 1; std::cout << "ray-count LOD: ON" << std::endl; break;         // L = activer le LOD par raréfaction de rayons
-                case sf::Keyboard::Scan::K: camera->lod_force = 0; std::cout << "ray-count LOD: OFF" << std::endl; break;        // K = désactiver
                 default:
                     break;
                 }

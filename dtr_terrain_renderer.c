@@ -223,16 +223,15 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
     const float x_angle_yscreen_offset_first_column = -render_height * camera_x_angle_tan / 2.0f;
     const float x_angle_yscreen_offset_increment_column = render_height * camera_x_angle_tan / render_width;
 
-    // Ray-count LOD (toggle: camera->lod_force != 0). Beyond ray_thin_start_level, keep
-    // only 1 column in ray_thin_stride and let each survivor widen its far rects to
-    // cover the columns that stopped. The stride is a CONSTANT ~= the oversampling ratio
+    // Ray-count LOD (always on). Beyond ray_thin_start_level, keep only 1 column in
+    // ray_thin_stride and let each survivor widen its far rects to cover the columns
+    // that stopped. The stride is a CONSTANT ~= the oversampling ratio
     // (mipmap_aggressiveness), NOT 2^(level-1): rays-per-texel stays roughly constant with
     // distance (both ray spacing and texel size scale with d), so a per-level doubling
     // stride throws away far more than the redundancy and shimmers hard when moving.
-    const uint8_t camera_terrain_force_ray_vanished = camera->lod_force;
     const uint8_t ray_thin_start_level = 2u;
     uint32_t ray_thin_stride = 1u;
-    if (camera_terrain_force_ray_vanished != 0 && mip_max_level >= ray_thin_start_level)
+    if (mip_max_level >= ray_thin_start_level)
     {
         // Largest power of two <= mipmap_aggressiveness (capped), i.e. how many rays are
         // redundant per texel. agg <= 1 -> stride 1 -> thinning effectively off.

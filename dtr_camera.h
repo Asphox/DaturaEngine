@@ -26,7 +26,8 @@ typedef struct DTR_Camera
     float mipmap_aggressiveness;    // terrain mipmap LOD switching: 0 = mips off (always level 0),
                                     // 1 = switch level when a column texel projects narrower than one
                                     // screen column, >1 = divides the switch distances (switch sooner).
-    uint8_t  lod_force;
+                                    // Also drives the always-on ray-count LOD: the far-field ray-thinning
+                                    // stride is the largest power of two <= this value.
 }DTR_Camera;
 
 #ifdef __cplusplus
