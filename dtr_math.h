@@ -8,7 +8,7 @@
 #include "dtr_defines.h"
 
 // positive fmodf
-inline float pfmodf(float x, float y)
+static inline float pfmodf(float x, float y)
 {
     x = fmodf(x, y);
     if (x < 0.0f)
@@ -19,7 +19,7 @@ inline float pfmodf(float x, float y)
 }
 
 // fast fmodf for X modulo power of 2 (IEEE-754 floating point representation)
-inline float fast_ieee754_fmodf2p(float x, float y)
+static inline float fast_ieee754_fmodf2p(float x, float y)
 {
     uint32_t x_i = *(uint32_t*)(&x);
     uint32_t y_i = *(uint32_t*)(&y);
@@ -35,7 +35,7 @@ inline float fast_ieee754_fmodf2p(float x, float y)
 }
 
 // fast positive fmodf for X modulo power of 2 (IEEE-754 floating point representation)
-inline float fast_ieee754_pfmodf2p(float x, float y)
+static inline float fast_ieee754_pfmodf2p(float x, float y)
 {
     x = fast_ieee754_fmodf2p(x, y);
     if (x < 0.0f)
@@ -46,7 +46,7 @@ inline float fast_ieee754_pfmodf2p(float x, float y)
 }
 
 // fast integer modulo with power of 2
-inline uint32_t dtr_fast_pmod2p(uint32_t n, uint32_t m)
+static inline uint32_t dtr_fast_pmod2p(uint32_t n, uint32_t m)
 {
     return n & (m - 1);
 }
@@ -54,18 +54,18 @@ inline uint32_t dtr_fast_pmod2p(uint32_t n, uint32_t m)
 /**
 * @brief Conversion of a [0, 2^23] float to a u32 without using conversion instruction.
 */
-inline uint32_t dtr_fast_pf_to_u32(float f)
+static inline uint32_t dtr_fast_pf_to_u32(float f)
 { 
     f += (float)(1 << 23);
     return (*(uint32_t*)(&f) ) - 0x4B000000;
 }
 
-inline float dtr_fast_fminf(float a, float b)
+static inline float dtr_fast_fminf(float a, float b)
 {
 	return (a < b) ? a : b;
 }
 
-inline float dtr_fast_fmaxf(float a, float b)
+static inline float dtr_fast_fmaxf(float a, float b)
 {
     return (a > b) ? a : b;
 }
@@ -83,12 +83,12 @@ static inline float dtr_fast_fclampf(float v, float min, float max)
 */
 typedef uint16_t dtr_float16_t;
 
-inline dtr_float16_t float32_to_dtr_float16(float f)
+static inline dtr_float16_t float32_to_dtr_float16(float f)
 {
     return (dtr_float16_t)((*(uint32_t*)&f) >> 16);
 }
 
-inline float dtr_float16_to_float32(dtr_float16_t t)
+static inline float dtr_float16_to_float32(dtr_float16_t t)
 {
     uint32_t u = ((uint32_t)t) << 16;
     return *(float*)&u;
@@ -101,12 +101,12 @@ inline float dtr_float16_to_float32(dtr_float16_t t)
 */
 typedef uint16_t dtr_ufloat16_t;
 
-inline dtr_ufloat16_t float32_to_dtr_ufloat16(float f)
+static inline dtr_ufloat16_t float32_to_dtr_ufloat16(float f)
 {
 	return (dtr_ufloat16_t)((*(uint32_t*)&f) >> 15);
 }
 
-inline float dtr_ufloat16_to_float32(dtr_ufloat16_t t)
+static inline float dtr_ufloat16_to_float32(dtr_ufloat16_t t)
 {
     uint32_t u = ((uint32_t)t) << 15;
 	return *(float*)&u;

@@ -2,11 +2,16 @@
 
 #include "dtr.h"
 
+#include <new>
+
 #include "dtr_engine.hpp"
+#include "dtr_sprite.hpp"
 
 DTR_Engine* dtr_create_engine()
 {
-	DTR_CEngine* engine = new DTR_CEngine();
+	// nothrow so an allocation failure returns NULL across the C boundary instead of letting
+	// std::bad_alloc escape extern "C" (which would terminate, esp. with exceptions disabled).
+	DTR_CEngine* engine = new (std::nothrow) DTR_CEngine();
 	return reinterpret_cast<DTR_Engine*>(engine);
 }
 
@@ -33,7 +38,7 @@ DTR_Error	dtr_engine_get_option(DTR_Engine* engine, const char* option_name, voi
 DTR_Error	dtr_engine_add_custom_option(DTR_Engine* engine, const char* option_name, DTR_OptionType option_type, const void* default_value)
 {
 	DTR_CEngine* eng = reinterpret_cast<DTR_CEngine*>(engine);
-	return eng->add_custom_option(option_name, DTR_OT_Pointer, default_value);
+	return eng->add_custom_option(option_name, option_type, default_value);
 }
 
 DTR_Error	dtr_engine_get_option_type(DTR_Engine* engine, const char* option_name, DTR_OptionType* option_type_out)
@@ -170,9 +175,44 @@ DTR_GraphicalPipeline* dtr_graphical_context_get_graphical_pipeline(DTR_Graphica
 
 void dtr_graphical_context_set_graphical_pipeline(DTR_GraphicalContext* context, const DTR_GraphicalPipeline* pipeline)
 {
+	if (context == nullptr || pipeline == nullptr)
+		return;
 	DTR_CGraphicalContext* ctx = reinterpret_cast<DTR_CGraphicalContext*>(context);
 	DTR_GraphicalPipeline& gp = ctx->get_graphical_pipeline();
 	gp = *pipeline;
+}
+
+void dtr_graphical_context_render_frame(DTR_GraphicalContext* context,
+                                        const DTR_TerrainMapVoxel* terrain_map,
+                                        uint32_t max_draw_commands_per_ray)
+{
+	if (context == nullptr)
+		return;
+	DTR_CGraphicalContext* ctx = reinterpret_cast<DTR_CGraphicalContext*>(context);
+	const DTR_GraphicalPipeline& pipeline = ctx->get_graphical_pipeline();
+
+	if (pipeline.frame_started != nullptr)
+		pipeline.frame_started();
+
+	if (pipeline.terrain_renderer != nullptr && terrain_map != nullptr)
+	{
+		DTR_ParamTerrainRenderer renderer_params;
+		renderer_params.graphical_context = context;
+		renderer_params.max_draw_commands_per_ray = max_draw_commands_per_ray;
+		renderer_params.terrain_map = terrain_map;
+		pipeline.terrain_renderer(&renderer_params);
+	}
+
+	// Billboard stage: draw every sprite declared to the context (built-in .dtrs
+	// sampler), through the pipeline's billboard renderer.
+	dtr__render_context_sprites(context);
+
+	if (pipeline.frame_ended != nullptr)
+		pipeline.frame_ended();
+
+	// Terminate the draw-command stream so consumers know where to stop walking.
+	// Always in bounds, even if the buffer saturated (see terminate_stream).
+	ctx->terminate_stream();
 }
 
 void dtr_graphical_context_set_render_resolution(DTR_GraphicalContext* context, uint16_t width, uint16_t height)
@@ -183,6 +223,8 @@ void dtr_graphical_context_set_render_resolution(DTR_GraphicalContext* context, 
 
 void dtr_graphical_context_get_render_resolution(DTR_GraphicalContext* context, uint16_t* OUT_width, uint16_t* OUT_height)
 {
+	if (context == nullptr || OUT_width == nullptr || OUT_height == nullptr)
+		return;
 	DTR_CGraphicalContext* ctx = reinterpret_cast<DTR_CGraphicalContext*>(context);
 	ctx->get_render_resolution(*OUT_width, *OUT_height);
 }

@@ -1361,6 +1361,24 @@ dtrt_result dtrt_load(const char* path, DTR_TerrainMapVoxel* out_map)
     uint32_t uncompressed_size = rd_u32(file_header + 8);
     uint32_t compressed_size   = rd_u32(file_header + 12);
 
+    // Untrusted input: reject implausible header sizes BEFORE allocating. compressed_size
+    // must fit in the bytes actually left in the file, and the declared uncompressed payload
+    // is capped so a 16-byte file cannot request a multi-gigabyte malloc (DoS).
+    {
+        const uint64_t max_payload = (uint64_t)2u << 30;   // 2 GiB cap on the declared payload
+        const long header_end = ftell(f);
+        if (header_end < 0 || fseek(f, 0, SEEK_END) != 0) { fclose(f); return DTRT_ERR_IO; }
+        const long file_end = ftell(f);
+        if (file_end < 0 || fseek(f, header_end, SEEK_SET) != 0) { fclose(f); return DTRT_ERR_IO; }
+        const uint64_t avail = (file_end >= header_end) ? (uint64_t)(file_end - header_end) : 0u;
+        if (compressed_size == 0u || (uint64_t)compressed_size > avail ||
+            (uint64_t)uncompressed_size > max_payload)
+        {
+            fclose(f);
+            return DTRT_ERR_CORRUPT;
+        }
+    }
+
     uint8_t* comp = (uint8_t*)malloc(compressed_size ? compressed_size : 1u);
     uint8_t* payload = (uint8_t*)malloc(uncompressed_size ? uncompressed_size : 1u);
     if (!comp || !payload)
@@ -1408,8 +1426,11 @@ dtrt_result dtrt_load(const char* path, DTR_TerrainMapVoxel* out_map)
         return DTRT_ERR_BAD_VERSION;
     }
 
-    // Validate the header and reconstruct the expected payload size.
-    if (!dtrt_is_pow2(width) || !dtrt_is_pow2(height) || chunk_count == 0u ||
+    // Validate the header and reconstruct the expected payload size. width/height must be
+    // powers of two AND within the dimension enum bound (8192) the renderer relies on
+    // everywhere; a forged 16384+ would be a value outside DTR_ETerrainMapDimension.
+    if (!dtrt_is_pow2(width) || !dtrt_is_pow2(height) || width > 8192u || height > 8192u ||
+        chunk_count == 0u ||
         mip_level_count < 1u || mip_level_count > DTR_TERRAIN_MAP_MAX_MIP_LEVELS ||
         (width >> (mip_level_count - 1u)) == 0u || (height >> (mip_level_count - 1u)) == 0u)
     {
@@ -1561,6 +1582,16 @@ dtrt_result dtrt_read_info(const char* path,
     const uint32_t usize = rd_u32(fh + 8);
     const uint32_t csize = rd_u32(fh + 12);
     if (usize < 18u) { fclose(f); return DTRT_ERR_CORRUPT; }
+
+    // Untrusted input: bound csize by the bytes left in the file before allocating (DoS).
+    {
+        const long header_end = ftell(f);
+        if (header_end < 0 || fseek(f, 0, SEEK_END) != 0) { fclose(f); return DTRT_ERR_IO; }
+        const long file_end = ftell(f);
+        if (file_end < 0 || fseek(f, header_end, SEEK_SET) != 0) { fclose(f); return DTRT_ERR_IO; }
+        const uint64_t avail = (file_end >= header_end) ? (uint64_t)(file_end - header_end) : 0u;
+        if (csize == 0u || (uint64_t)csize > avail) { fclose(f); return DTRT_ERR_CORRUPT; }
+    }
 
     uint8_t* comp = (uint8_t*)malloc(csize ? csize : 1u);
     if (!comp) { fclose(f); return DTRT_ERR_OOM; }

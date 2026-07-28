@@ -25,7 +25,7 @@ private:
 
 public:
 	DTR_CTaskScheduler(DTR_CEngine& engine, std::size_t nb_threads);
-	~DTR_CTaskScheduler() = default;
+	~DTR_CTaskScheduler();
 
 	void			set_size_thread_pool(std::size_t nb_threads);
 
@@ -57,6 +57,10 @@ private:
 	std::condition_variable											m_cv;
 	std::atomic<size_t>												m_nb_pending_tasks = 0;
 	std::atomic<size_t>												m_nb_tasks_in_progress = 0;
+	// Pool-only pending count that drives m_cv. Distinct from m_nb_pending_tasks (which also
+	// counts pinned tasks): a pinned task the pool never dequeues must NOT keep the workers'
+	// wait predicate true, otherwise they busy-spin at 100% CPU until it is polled.
+	std::atomic<size_t>												m_nb_pending_pool_tasks = 0;
 
 	class CJobInfo
 	{

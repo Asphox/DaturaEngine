@@ -490,7 +490,7 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                         const uint16_t u_visible_start = dtr_fast_pf_to_u32(visible_start);
                         const uint16_t u_visible_end = dtr_fast_pf_to_u32(visible_end);
                         if (u_visible_start == u_visible_end)
-                            break;
+                            continue; // 0px intersection with THIS band only; other disjoint bands may still be hit
 
                         DTR_DrawCommand cmd;
                         cmd.type = DTR_DCT_FILLED_RECT;
@@ -548,24 +548,34 @@ void __internal_dtr_terrain_renderer_task(DTR_TaskContext* task_context)
                         // fill zbuffer section, once per screen column this span covers:
                         // width 1 normally, ray_thin_stride for a widened LOD survivor, so
                         // sprites clip against the terrain correctly in the covered columns.
-                        const uint32_t u_visible_start_pack = u_visible_start >> 1;
-                        const uint32_t u_visible_end_pack = u_visible_end >> 1;
+                        // Fill EXACTLY rows [u_visible_start, u_visible_end) (top-exclusive,
+                        // matching the drawn rect) in every covered column. Writing whole
+                        // 32-bit packs must never touch pack index render_height/2, which is
+                        // the first pack of the NEXT column: the previous inclusive/rounded
+                        // bounds spilled there (heap OOB on the last column, cross-column
+                        // corruption + inter-task race on inner columns). u_visible_end is
+                        // clamped to render_height, so pack_end <= zb_col_stride here.
                         const uint32_t zb_col_stride = (uint32_t)render_height >> 1;   // uint32 packs per column
-                        const uint32_t zb_span_cols = (uint32_t)ray_span_right - (uint32_t)i_ray;
+                        const uint32_t zb_span_cols  = (uint32_t)ray_span_right - (uint32_t)i_ray;
                         for (uint32_t zb_c = 0; zb_c < zb_span_cols; zb_c++)
                         {
-                            uint32_t* restrict zb32 = zbuffer32 + (size_t)zb_c * zb_col_stride;
-                            uint32_t i_line = u_visible_start_pack;
-                            // AVX2: 8 packs = 16 zbuffer entries per store (unaligned; base
-                            // alignment of zb32 is not guaranteed). Scalar tail finishes
-                            // the < 8 remaining packs, preserving the original inclusive bound.
-                            for (; i_line + 8u <= u_visible_end_pack + 1u; i_line += 8u)
-                                _mm256_storeu_si256((__m256i*)(zb32 + i_line), zbuffer_distance_pack256);
-                            for (; i_line <= u_visible_end_pack; ++i_line)
-                                zb32[i_line] = zbuffer_distance_pack32;
-                            // if odd count (last 16-bit entry, addressed within THIS column)
-                            if (u_visible_end & 1)
-                                ((zbuffer16_t*)zb32)[u_visible_end - 1] = zbuffer_distance;
+                            uint32_t* restrict  zb32 = zbuffer32 + (size_t)zb_c * zb_col_stride;
+                            zbuffer16_t* restrict zb16 = (zbuffer16_t*)zb32;
+                            uint32_t lo = u_visible_start;
+                            const uint32_t hi = u_visible_end;               // exclusive
+                            // Odd bottom edge: one scalar entry, then lo is pack-aligned (even).
+                            if (lo & 1u) { zb16[lo] = zbuffer_distance; ++lo; }
+                            // Full 32-bit packs cover the even-aligned middle [lo, hi & ~1).
+                            uint32_t pack = lo >> 1;
+                            const uint32_t pack_end = hi >> 1;               // exclusive: packs [pack, pack_end)
+                            // AVX2: 8 packs = 16 zbuffer entries per store (unaligned base).
+                            for (; pack + 8u <= pack_end; pack += 8u)
+                                _mm256_storeu_si256((__m256i*)(zb32 + pack), zbuffer_distance_pack256);
+                            for (; pack < pack_end; ++pack)
+                                zb32[pack] = zbuffer_distance_pack32;
+                            // Odd top edge: one leftover scalar entry at hi-1 (within THIS column).
+                            if (hi & 1u)
+                                zb16[hi - 1u] = zbuffer_distance;
                         }
 
 

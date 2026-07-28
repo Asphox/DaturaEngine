@@ -51,7 +51,7 @@
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <LanguageStandard_C>stdc11</LanguageStandard_C>
-      <AdditionalIncludeDirectories>$(ProjectDir)..;$(ProjectDir)..\ThirdParties\doctest;$(ProjectDir)..\ThirdParties\zstd\lib;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)..;$(ProjectDir)..\ThirdParties\doctest;$(ProjectDir)..\ThirdParties\zstd\lib;$(ProjectDir)..\ThirdParties\moodycamel;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -69,7 +69,7 @@
       <LanguageStandard>stdcpp20</LanguageStandard>
       <LanguageStandard_C>stdc11</LanguageStandard_C>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
-      <AdditionalIncludeDirectories>$(ProjectDir)..;$(ProjectDir)..\ThirdParties\doctest;$(ProjectDir)..\ThirdParties\zstd\lib;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)..;$(ProjectDir)..\ThirdParties\doctest;$(ProjectDir)..\ThirdParties\zstd\lib;$(ProjectDir)..\ThirdParties\moodycamel;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -82,10 +82,45 @@
     <!-- doctest runner (implementation compiled once) + the test suites (C++). -->
     <ClCompile Include="doctest_main.cpp" />
     <ClCompile Include="test_dtrt.cpp" />
+    <ClCompile Include="test_dtrs.cpp" />
+    <ClCompile Include="test_scheduler.cpp" />
+    <ClCompile Include="test_draw_stream.cpp" />
     <!-- Engine code under test, compiled straight in (no DLL dependency). -->
     <ClCompile Include="..\dtrt\dtrt.c">
       <CompileAs>CompileAsC</CompileAs>
       <LanguageStandard_C>stdc11</LanguageStandard_C>
+    </ClCompile>
+    <ClCompile Include="..\dtrs\dtrs.c">
+      <CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+    </ClCompile>
+    <!-- Engine + task scheduler under test (SFML-free), compiled straight in. -->
+    <ClCompile Include="..\dtr.cpp" />
+    <ClCompile Include="..\dtr_engine.cpp" />
+    <ClCompile Include="..\dtr_task.cpp" />
+    <ClCompile Include="..\dtr_task_scheduler.cpp" />
+    <ClCompile Include="..\dtr_graphical_context.cpp" />
+    <ClCompile Include="..\dtr_sprite.cpp" />
+    <!-- Hot-path C renderers: referenced by the engine ctor; need AVX2 + C11. -->
+    <ClCompile Include="..\dtr_terrain_renderer.c">
+      <CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <SDLCheck>false</SDLCheck>
+      <ConformanceMode>false</ConformanceMode>
+      <TreatWarningAsError>false</TreatWarningAsError>
+      <BufferSecurityCheck>false</BufferSecurityCheck>
+    </ClCompile>
+    <ClCompile Include="..\dtr_billboard_sprite_renderer.c">
+      <CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <SDLCheck>false</SDLCheck>
+      <ConformanceMode>false</ConformanceMode>
+      <TreatWarningAsError>false</TreatWarningAsError>
+      <BufferSecurityCheck>false</BufferSecurityCheck>
     </ClCompile>
     <ClCompile Include="..\ThirdParties\zstd\zstd_unity.c">
       <CompileAs>CompileAsC</CompileAs>
@@ -100,6 +135,7 @@
   <ItemGroup>
     <ClInclude Include="..\ThirdParties\doctest\doctest.h" />
     <ClInclude Include="..\dtrt\dtrt.h" />
+    <ClInclude Include="..\dtrs\dtrs.h" />
     <ClInclude Include="..\dtr_terrain_renderer.h" />
     <ClInclude Include="..\dtr_color.h" />
   </ItemGroup>

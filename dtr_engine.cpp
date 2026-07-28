@@ -59,7 +59,7 @@ DTR_Error	DTR_CEngine::get_option(const char* option_name, void** option_value_o
 	else if(std::holds_alternative<std::string>(it->second))
 		*option_value_out = reinterpret_cast<void*>((char*)std::get<std::string>(it->second).c_str());
 	else if(std::holds_alternative<std::wstring>(it->second))
-		*option_value_out = reinterpret_cast<void*>((wchar_t*)std::get<std::string>(it->second).c_str());
+		*option_value_out = reinterpret_cast<void*>((wchar_t*)std::get<std::wstring>(it->second).c_str());
 	else if(std::holds_alternative<void*>(it->second))
 		*option_value_out = std::get<void*>(it->second);
 	else

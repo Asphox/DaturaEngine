@@ -168,6 +168,15 @@
       <LanguageStandard_C>stdc11</LanguageStandard_C>
       <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)ThirdParties\zstd\lib;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
+    <ClCompile Include="dtrs\dtrs.c">
+      <CompileAs Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">CompileAsC</CompileAs>
+      <CompileAs Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">CompileAsC</CompileAs>
+      <CompileAs Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">CompileAsC</CompileAs>
+      <CompileAs Condition="'$(Configuration)|$(Platform)'=='Release|x64'">CompileAsC</CompileAs>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)ThirdParties\zstd\lib;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="dtr_sprite.cpp" />
     <ClCompile Include="ThirdParties\zstd\zstd_unity.c">
       <CompileAs>CompileAsC</CompileAs>
       <LanguageStandard_C>stdc11</LanguageStandard_C>
@@ -205,6 +214,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="dtr_billboard_sprite_renderer.h" />
+    <ClInclude Include="dtr_sprite.h" />
+    <ClInclude Include="dtr_sprite.hpp" />
+    <ClInclude Include="dtrs\dtrs.h" />
     <ClInclude Include="dtr_camera.h" />
     <ClInclude Include="dtr.h" />
     <ClInclude Include="dtr_defines.h" />

@@ -114,6 +114,7 @@
         <li><a href="#pipe-fusion">Merging the rectangles</a></li>
         <li><a href="#pipe-lod">Cheating on distance</a></li>
         <li><a href="#pipe-sprites">Sprites: a slot you fill</a></li>
+        <li><a href="#pipe-dtrs">A sprite pack it ships</a></li>
         <li><a href="#pipe-generic">The engine never touches the screen</a></li>
       </ul>
       <p class="grp">IV · The task system</p>
@@ -774,6 +775,154 @@
 </ul>
 <p>The engine does not know or care which of these it is. It reserves a slice of the screen at the right size and depth; your code paints whatever texture or content belongs there.</p>
 <p>Whatever you draw, one service comes for free. The sprite carries its own distance, and you get the terrain's depth record from front-to-back painting, so you can hide exactly the parts that sit behind a hill or a wall and show the rest. That per-pixel comparison is the entire reason the renderer recorded depth in the first place. Same pattern as everywhere else in Datura: it settles the where and the how-far, and leaves the actual drawing to code you can replace.</p>
+
+<h3 id="pipe-dtrs">A sprite pack it ships</h3>
+<p>The directional sprite in that list is not hypothetical. Datura ships one, and fills the slot for you from a small file of its own: the <code>.dtrs</code> pack ("Datura Sprite"). It is the sister of the terrain format, built on the same skeleton — a header, a zstd-compressed payload, and the same bias toward doing the heavy work once, at save time. Where a <code>.dtrt</code> stores a world, a <code>.dtrs</code> stores the pictures for one or more sprites.</p>
+
+<h4>Three axes: animation, frame, angle</h4>
+<p>A single sprite is not one image but a little cube of them, indexed on three axes. It has several <strong>animations</strong> (idle, walk, attack); each animation is a strip of <strong>frames</strong>; and each frame is stored from several <strong>angles</strong>, so the sprite reads correctly as you move around it. Ask for "frame 3 of <em>walk</em>, seen from 27°" and the pack hands back exactly that image.</p>
+
+<div class="fig">
+<svg viewBox="0 0 720 250" font-family="monospace" font-size="11">
+  <text x="10" y="18" fill="#9aa7b4">one sprite = animations × frames × angles</text>
+  <!-- stacked grids (animations) drawn back to front -->
+  <rect x="152" y="58" width="156" height="104" fill="#171b21" stroke="#2a323c"/>
+  <rect x="136" y="74" width="156" height="104" fill="#1b212a" stroke="#2a323c"/>
+  <!-- front grid = one animation, cols = frames, rows = angles -->
+  <g stroke="#2a323c">
+    <rect x="120" y="90" width="156" height="104" fill="#1d232b"/>
+    <line x1="146" y1="90" x2="146" y2="194"/><line x1="172" y1="90" x2="172" y2="194"/><line x1="198" y1="90" x2="198" y2="194"/><line x1="224" y1="90" x2="224" y2="194"/><line x1="250" y1="90" x2="250" y2="194"/>
+    <line x1="120" y1="116" x2="276" y2="116"/><line x1="120" y1="142" x2="276" y2="142"/><line x1="120" y1="168" x2="276" y2="168"/>
+  </g>
+  <!-- highlight one cell: frame 3, some angle -->
+  <rect x="172" y="116" width="26" height="26" fill="#3d2a3d" stroke="#c792ea" stroke-width="1.6"/>
+  <text x="185" y="133" fill="#c792ea" text-anchor="middle" font-size="9">◅</text>
+  <text x="198" y="214" fill="#57c7ff" text-anchor="middle" font-size="10.5">frames →</text>
+  <text x="106" y="145" fill="#8ce99a" text-anchor="middle" font-size="10.5" transform="rotate(-90 106 145)">angles →</text>
+  <text x="300" y="70" fill="#5f6b78" font-size="10">↖ each layer</text>
+  <text x="300" y="84" fill="#5f6b78" font-size="10">is one animation</text>
+  <!-- right-hand notes -->
+  <g font-size="11" fill="#9aa7b4">
+    <text x="360" y="98">Each animation carries its <tspan fill="#e7ecf1">own</tspan> frame</text>
+    <text x="360" y="116">count and its own angle count — the two</text>
+    <text x="360" y="134">inner axes are ragged on purpose:</text>
+    <text x="380" y="158" fill="#ffcb6b">• a spinning pickup: 1 angle × 40 frames</text>
+    <text x="380" y="178" fill="#57c7ff">• a statue: 16 angles × 1 frame</text>
+    <text x="380" y="198" fill="#8ce99a">• a runner: many angles × many frames</text>
+  </g>
+</svg>
+<div class="cap">A sprite is a ragged cube of images. The angle axis makes it turn to face you correctly; the frame axis makes it animate. Neither count is shared between animations — the walk cycle and the idle pose can store completely different numbers of both.</div>
+</div>
+
+<p>Two per-animation flags round it out. <strong>Loop</strong> decides whether playback wraps or stops on the last frame. <strong>Mirror</strong> (below) halves the stored angles. Each sprite also picks a <strong>pivot</strong> — center or feet — the point the engine plants at its world position, so a character stands <em>on</em> the ground while an icon floats centered on it. And several named sprites live in one pack, the way several textures share one atlas: the sphere, the knight, and the runners of the demo all come out of a single file.</p>
+
+<h4>Mirror: store half the ring</h4>
+<p>Most characters are roughly symmetric left to right, so storing the left-facing angles is wasteful when the right-facing ones are just their mirror image. The mirror flag says exactly that: keep only half the ring of angles, and when the view falls in the other half, flip the nearest stored angle horizontally. Half the texels on disk, for no visible loss on anything symmetric.</p>
+
+<div class="fig">
+<svg viewBox="0 0 720 230" font-family="monospace" font-size="11">
+  <text x="10" y="18" fill="#9aa7b4">top-down: which angle to show for a given view direction</text>
+  <!-- mirror axis -->
+  <line x1="210" y1="46" x2="210" y2="200" stroke="#2a323c" stroke-dasharray="5 4"/>
+  <text x="210" y="40" fill="#5f6b78" text-anchor="middle" font-size="9">mirror axis</text>
+  <!-- sprite center -->
+  <circle cx="210" cy="123" r="6" fill="#ffcb6b"/>
+  <!-- stored (left) arrows -->
+  <g stroke="#57c7ff" stroke-width="1.6" fill="none" marker-end="url(#sp)">
+    <line x1="210" y1="123" x2="135" y2="123"/>
+    <line x1="210" y1="123" x2="157" y2="70"/>
+    <line x1="210" y1="123" x2="157" y2="176"/>
+  </g>
+  <!-- shared axis directions -->
+  <g stroke="#9aa7b4" stroke-width="1.3" fill="none" marker-end="url(#spg)">
+    <line x1="210" y1="123" x2="210" y2="58"/>
+    <line x1="210" y1="123" x2="210" y2="188"/>
+  </g>
+  <!-- mirrored (right) arrows, dashed -->
+  <g stroke="#c792ea" stroke-width="1.4" fill="none" stroke-dasharray="4 3" marker-end="url(#spv)">
+    <line x1="210" y1="123" x2="285" y2="123"/>
+    <line x1="210" y1="123" x2="263" y2="70"/>
+    <line x1="210" y1="123" x2="263" y2="176"/>
+  </g>
+  <defs>
+    <marker id="sp"  markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#57c7ff"/></marker>
+    <marker id="spg" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#9aa7b4"/></marker>
+    <marker id="spv" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#c792ea"/></marker>
+  </defs>
+  <text x="120" y="60" fill="#57c7ff" font-size="10">stored angles</text>
+  <text x="300" y="60" fill="#c792ea" font-size="10">flipped copies</text>
+  <g font-size="11" fill="#9aa7b4">
+    <text x="400" y="96">The renderer picks the stored angle</text>
+    <text x="400" y="114">nearest to the direction sprite → camera.</text>
+    <text x="400" y="138" fill="#e7ecf1">Land in the right half and it flips the</text>
+    <text x="400" y="156" fill="#e7ecf1">matching left-half image instead of</text>
+    <text x="400" y="174" fill="#e7ecf1">reading a stored one.</text>
+  </g>
+</svg>
+<div class="cap">The angle shown is chosen from the direction between sprite and camera, not from where the camera looks — so spinning on the spot never flips the sprite, but walking around it does. With mirror on, only the blue half is on disk; the violet half is the same images flipped.</div>
+</div>
+
+<h4>Stored like the terrain: a column pool</h4>
+<p>A sprite pack does not keep those grids as flat images. It stores them exactly the way <a href="#part-2">Part II</a> stores terrain: every vertical column of a frame is run-length encoded into a little stack of colored blocks (a color plus a run height), and all the columns of every sprite, every frame, every angle draw from <strong>one shared pool</strong> that is deduplicated with the same sub-part reuse — a short column can point into the middle of a longer one. It is the catalogue-of-shapes trick from the terrain format, turned sideways onto sprite columns.</p>
+<p>Transparency is just the absence of blocks. A column's leading and trailing transparent texels cost nothing (a per-column offset plus an implied end), and an internal gap — the hole between an arm and the torso — is a see-through block, precisely like a terrain column's air. Color is packed the terrain's way too (<code>R8 G8 B6 A2</code>), and each column is described by a single <strong>four-byte descriptor</strong>: where its blocks start in the pool, how many, and its offset from the top. That tight descriptor is what caps a sprite at 64 texels tall.</p>
+
+<div class="fig">
+<svg viewBox="0 0 720 210" font-family="monospace" font-size="11">
+  <text x="10" y="16" fill="#9aa7b4">one frame…</text>
+  <!-- a tiny sprite grid, one column highlighted -->
+  <g stroke="#2a323c">
+    <rect x="20" y="28" width="84" height="132" fill="#0b0e12"/>
+  </g>
+  <!-- filled cells of the highlighted column (x=3) -->
+  <rect x="56" y="40"  width="12" height="18" fill="#3d2a3d" stroke="#c792ea" stroke-width="0.6"/>
+  <rect x="56" y="58"  width="12" height="18" fill="#3d2a3d" stroke="#c792ea" stroke-width="0.6"/>
+  <rect x="56" y="88"  width="12" height="30" fill="#2d5a2f" stroke="#8ce99a" stroke-width="0.6"/>
+  <rect x="56" y="118" width="12" height="24" fill="#3a2f1a" stroke="#ffcb6b" stroke-width="0.6"/>
+  <rect x="55" y="28"  width="14" height="132" fill="none" stroke="#57c7ff" stroke-dasharray="3 2"/>
+  <text x="40" y="178" fill="#5f6b78" font-size="10">one column ↑</text>
+
+  <text x="126" y="98" fill="#57c7ff" font-size="15">→</text>
+
+  <text x="160" y="16" fill="#9aa7b4">…run-length blocks (color + height)</text>
+  <g stroke="#0f1216">
+    <rect x="170" y="40"  width="70" height="36" fill="#3d2a3d"/><text x="205" y="63" fill="#c792ea" text-anchor="middle" font-size="9">hair ×2</text>
+    <rect x="170" y="76"  width="70" height="14" fill="none" stroke="#5f6b78" stroke-dasharray="3 2"/><text x="205" y="87" fill="#5f6b78" text-anchor="middle" font-size="8">gap</text>
+    <rect x="170" y="90"  width="70" height="30" fill="#2d5a2f"/><text x="205" y="110" fill="#8ce99a" text-anchor="middle" font-size="9">shirt ×5</text>
+    <rect x="170" y="120" width="70" height="24" fill="#3a2f1a"/><text x="205" y="137" fill="#ffcb6b" text-anchor="middle" font-size="9">legs ×4</text>
+  </g>
+
+  <text x="262" y="98" fill="#57c7ff" font-size="15">→</text>
+
+  <text x="300" y="16" fill="#9aa7b4">…one shared, deduplicated pool</text>
+  <g stroke="#0f1216">
+    <rect x="300" y="40" width="26" height="30" fill="#3d2a3d"/>
+    <rect x="326" y="40" width="26" height="30" fill="#2d5a2f"/>
+    <rect x="352" y="40" width="26" height="30" fill="#3a2f1a"/>
+    <rect x="378" y="40" width="26" height="30" fill="#26364a"/>
+    <rect x="404" y="40" width="26" height="30" fill="#3d2a3d"/>
+    <text x="418" y="60" fill="#5f6b78" text-anchor="middle" font-size="12">…</text>
+  </g>
+  <text x="300" y="96" fill="#5f6b78" font-size="10">every column is a run inside this pool;</text>
+  <text x="300" y="110" fill="#5f6b78" font-size="10">identical and nested columns collapse onto one</text>
+  <text x="300" y="150" fill="#e7ecf1" font-size="11">4-byte descriptor per column:</text>
+  <g font-size="10" fill="#9aa7b4">
+    <text x="300" y="168">offset into pool · count · height offset</text>
+    <text x="300" y="186" fill="#5f6b78">(the 6-bit height offset caps height at 64)</text>
+  </g>
+</svg>
+<div class="cap">Sprite columns are stored just like terrain columns: run-length blocks drawn from a shared, deduplicated pool. At draw time the sampler expands one column at a time, so the flat image never has to exist in full.</div>
+</div>
+
+<div class="note">The point of this is <strong>memory, not disk</strong>. Zipping the old flat images already squeezed the file, so on disk the column pool is about the same size. But <em>loaded</em>, the demo pack drops from roughly 580&nbsp;KB of flat pixels to about 33&nbsp;KB — a ~17× cut — and it arrives as render-ready columns instead of textures the sampler must re-read pixel by pixel. Exactly the bargain the terrain format strikes in <a href="#fmt-deal">Part II</a>: spend the effort once at save time, and what you load is small and already in the shape the renderer wants. The cost is that the color is now lossy — blue drops to six bits, and a texel is either fully opaque or a hole.</div>
+
+<h4>Declaring one to a scene</h4>
+<p>Three opaque handles, borrowed straight from the terrain side's playbook. A <strong>pack</strong> is a loaded file, owned by the application. An <strong>asset</strong> is one sprite inside it, shared by every copy on screen. A <strong>sprite</strong> is a single instance declared to a graphical context: a world position, a size, a facing direction, and its own playback state. You load a pack, find an asset by name, and add as many instances as you like — the four runners orbiting the obstacle in the demo are four instances of one asset. Once per frame you advance the animations (a single call that ticks every playing instance) and then render; the engine picks each instance's angle and frame and draws it. Nothing about the sprite's layout is exposed: as with the terrain, you hold a handle and set or get facts through it.</p>
+
+<h4>Drawing it: depth, and the same two fusions</h4>
+<p>The built-in sampler is just one consumer of the generic slot from the previous section — Datura writes it so you do not have to. But making it sit correctly in a voxel world took two details worth calling out, both about depth.</p>
+<p>First, a sprite's distance is quantized into the depth record <strong>exactly the way the terrain quantizes its own</strong> — integer distance times an integer step, not the tempting floating-point ratio. Get that subtly wrong and the error grows with distance: a sprite standing right in front of an obstacle reads as slightly farther than it is, and far from the camera the obstacle wrongly swallows it. Matching the terrain's arithmetic to the bit makes the two agree at every range.</p>
+<p>Second, the sampler <strong>writes its own depth as it paints</strong>, so sprites occlude each other by distance rather than by draw order. Without that, whichever sprite happened to be drawn last always won, and a runner behind another would show through in front of it.</p>
+<p>Beyond depth, the sampler earns its keep with the very same trick the terrain uses: it fuses. Each screen column is built as vertical runs of same-color texels — one rectangle per run, not one per texel — and then identical rectangles are glued sideways across neighboring columns. A large flat area, a plain gray torso filling the screen, collapses from one rectangle per column to a handful, the same two-way merge described in <a href="#pipe-fusion">Merging the rectangles</a>. Stand right up against a big sprite and the draw-command count stays small instead of ballooning to one command per ray.</p>
 
 <h3 id="pipe-generic">The engine never touches the screen</h3>
 <p>Here is the part that surprises people. Datura's renderer never puts a pixel on a display. It produces that list of "fill this rectangle" instructions and stops. Turning the list into light is somebody else's job.</p>

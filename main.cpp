@@ -501,32 +501,20 @@ int main(int argc, char** argv)
 
     sf::RenderWindow window(sf::VideoMode({ WIDTH, HEIGHT }), "Voxtrot !");
 
-    // le sprite directionnel de test (16 frames générées par code)
-    static DirectionalSprite mechant_dir;
-    make_test_directional_sprite(mechant_dir, 16, 16, 16);
-
-    // le sprite
-    DTR_BillboardSprite sprite_mechant;
-	sprite_mechant.x = 700.f;
-    sprite_mechant.z = 512.f;
-	sprite_mechant.y = 16.f;
-    sprite_mechant.width = 16.f;
-    sprite_mechant.height = 16.f;
-    sprite_mechant.custom_renderer = &render_sprite_billboard;
-	sprite_mechant.data = &mechant_dir;
-    sprite_mechant.facing_angle = 0.0f; // le sprite "regarde" vers +X (frame 0 = vue de face)
+    // Les sprites ne sont plus câblés à la main ici : ils sont chargés depuis
+    // demo.dtrs et DÉCLARÉS au contexte graphique après sa création (voir plus bas).
 
     // La map n'est plus construite en memoire ici : elle est chargee
     // exclusivement depuis map.dtrt (generee via l'argument --generate_map).
     DTR_TerrainMapVoxel terrain_map = {};
     {
-        const dtrt_result load_result = dtrt_load("dust4x.dtrt", &terrain_map);
+        //const dtrt_result load_result = dtrt_load("dust4x.dtrt", &terrain_map);
         // v4 format only: re-export legacy v3 maps (dust*/rift) before loading them.
-        //const dtrt_result load_result = dtrt_load("map.dtrt", &terrain_map);
+        const dtrt_result load_result = dtrt_load("demo_terrain.dtrt", &terrain_map);
         if (load_result != DTRT_OK)
         {
-            std::cerr << "Impossible de charger dust2.dtrt (code " << (int)load_result
-                      << "). Lance d'abord l'executable avec --generate_map." << std::endl;
+            std::cerr << "Impossible de charger demo_terrain.dtrt (code " << (int)load_result
+                      << ")." << std::endl;
             return -1;
         }
     }
@@ -556,17 +544,61 @@ int main(int argc, char** argv)
     // coins proches tiennent dans le FOV horizontal (~72°).
     const float map_w = (float)terrain_map.width;
     const float map_h = (float)terrain_map.height;
-    camera->x = -0.4f * map_w;   // en retrait derrière le bord X=0 (plus proche)
-    camera->z =  0.5f * map_h;   // centré latéralement (face à +X => vise le centre)
-    camera->y =  0.2f * map_w;   // altitude d'overview (plus bas)
+    // Vue au sol face à +X pour tester les sprites (obstacle + sprites au centre).
+    camera->x = 8.0f;
+    camera->z = 0.5f * map_h;    // centré latéralement (~64)
+    camera->y = 14.0f;           // hauteur d'yeux au-dessus du sol plat
     camera->x_angle = 0.f;
-    camera->z_angle = -1.1f;     // horizon très haut => vue fortement plongeante (quasi top-down)
-    camera->y_angle = 0.f;       // face à +X (vers la carte)
-    camera->render_distance = 16000;
+    camera->z_angle = -0.15f;    // très légèrement plongeant
+    camera->y_angle = 0.f;       // face à +X (vers l'obstacle et les sprites)
+    camera->render_distance = 4000;
     camera->fov = 3.1415f / 2.5f;
     camera->mipmap_aggressiveness = 2.0f;   // defaut (= touche 3) : bon compromis // 0 = off, 1 = neutre, >1 = plus tot
     camera->fisheye_factor = 1.0f;
     camera->aspect_ratio = (float)render_width / (float)render_height;
+
+    // --- Sprites de démo : chargés depuis demo.dtrs et déclarés au contexte ---
+    // (posés sur le sol plat ~z=4 de demo_terrain.dtrt, autour de l'obstacle central).
+    DTR_SpritePack* sprite_pack = dtr_sprite_pack_load("demo.dtrs");
+    DTR_Sprite* runners[4] = { nullptr, nullptr, nullptr, nullptr };
+    if (sprite_pack)
+    {
+        const float ground = 4.0f;   // surface plate de demo_terrain.dtrt
+        DTR_SpriteAsset* a_sphere = dtr_sprite_pack_find_asset(sprite_pack, "sphere");
+        DTR_SpriteAsset* a_knight = dtr_sprite_pack_find_asset(sprite_pack, "knight");
+        DTR_SpriteAsset* a_runner = dtr_sprite_pack_find_asset(sprite_pack, "runner");
+
+        if (a_sphere)
+        {
+            DTR_Sprite* s = dtr_graphical_context_add_sprite(graphical_context, a_sphere);
+            dtr_sprite_set_size(s, 14.f, 14.f);
+            dtr_sprite_set_position(s, 52.f, ground + 7.f, 50.f);
+        }
+        if (a_knight)
+        {
+            DTR_Sprite* s = dtr_graphical_context_add_sprite(graphical_context, a_knight);
+            dtr_sprite_set_size(s, 14.f, 20.f);
+            dtr_sprite_set_position(s, 80.f, ground + 10.f, 78.f);
+        }
+        if (a_runner)
+        {
+            const int run_anim = dtr_sprite_asset_find_animation(a_runner, "run");
+            // Quatre coureurs qui orbitent l'obstacle, écartés de 90° (positions + facing
+            // mis à jour chaque frame dans la boucle). Phases d'animation désynchronisées.
+            for (int k = 0; k < 4; ++k)
+            {
+                runners[k] = dtr_graphical_context_add_sprite(graphical_context, a_runner);
+                dtr_sprite_set_size(runners[k], 14.f, 20.f);
+                dtr_sprite_animation_start(runners[k], run_anim, 0.f, 1);
+                dtr_sprite_set_frame(runners[k], (uint16_t)(k * 2));
+            }
+        }
+    }
+    else
+    {
+        std::cerr << "demo.dtrs introuvable : lance le generateur de sprites d'abord." << std::endl;
+    }
+    float sprite_orbit_t = 0.0f;
 
     intptr_t current_worker_count = std::thread::hardware_concurrency();
     //intptr_t current_worker_count = 1;
@@ -645,9 +677,21 @@ int main(int argc, char** argv)
                                   || sf::Keyboard::isKeyPressed(sf::Keyboard::Scan::RShift);
             const float move = move_speed * dt * (speed_boost ? 3.0f : 1.0f);
 
-            // déplacement du sprite de démo, en unités/seconde (indépendant du framerate)
-            const float sprite_speed = 30.0f;
-            sprite_mechant.x -= sprite_speed * dt;
+            // Anime + fait orbiter le runner autour de l'obstacle : teste la sélection
+            // directionnelle (le facing suit la vitesse), l'animation et l'occlusion.
+            sprite_orbit_t += dt;
+            {
+                const float cxo = 64.0f, czo = 64.0f, rad = 22.0f;
+                for (int k = 0; k < 4; ++k)
+                {
+                    if (!runners[k]) continue;
+                    const float ang = sprite_orbit_t * 0.6f + (float)k * 1.5707963f;  // écartés de 90°
+                    dtr_sprite_set_position(runners[k], cxo + cosf(ang) * rad, 14.0f, czo + sinf(ang) * rad);
+                    dtr_sprite_set_facing(runners[k], ang + 1.5707963f);   // sens du mouvement
+                }
+            }
+            // Avance les animations des sprites déclarés avant le rendu.
+            dtr_graphical_context_update(graphical_context, dt);
 
             const float fwd_cos = cosf(camera->y_angle);
             const float fwd_sin = sinf(camera->y_angle);
@@ -665,48 +709,22 @@ int main(int argc, char** argv)
         window.clear();
         const auto time_start_renderer{ std::chrono::high_resolution_clock::now() };
 
-        auto graphical_pipeline = dtr_graphical_context_get_graphical_pipeline(graphical_context);
-        if (graphical_pipeline->frame_started != nullptr)
-            graphical_pipeline->frame_started();
-
-        if (graphical_pipeline->terrain_renderer != nullptr)
+        // Suivi de terrain expérimental (résultat inutilisé : la ligne camera->y
+        // reste commentée) -- logique caméra, gardée hors du moteur.
         {
-            DTR_ParamTerrainRenderer renderer_params;
-            renderer_params.graphical_context = graphical_context;
-            renderer_params.max_draw_commands_per_ray = max_draw_commands_per_ray;
-            renderer_params.terrain_map = &terrain_map;
-
-            const uint32_t heightmap_width_i = (uint32_t)terrain_map.width;
-            const uint32_t heightmap_height_i = (uint32_t)terrain_map.height;
-            const float pos_x = pfmodf(camera->x, (float)terrain_map.width);
-            const float pos_z = pfmodf(camera->z, (float)terrain_map.height);
-            const uint32_t pos_x_i = (uint32_t)pos_x;
-            const uint32_t pos_z_i = (uint32_t)pos_z;
+            const uint32_t pos_x_i = (uint32_t)pfmodf(camera->x, (float)terrain_map.width);
+            const uint32_t pos_z_i = (uint32_t)pfmodf(camera->z, (float)terrain_map.height);
             int32_t follow_base = 0;
             const DTR_TerrainVoxelColumn* follow_col = dtr_terrain_column_at(&terrain_map, 0, pos_x_i, pos_z_i, &follow_base);
-            uint32_t index_voxel = follow_col->index_start_voxel;
+            const uint32_t index_voxel = follow_col->index_start_voxel;
             const float offset_height = (float)(follow_base + (int32_t)follow_col->height_offset);
-            //camera->y = fmaxf(renderer_params.terrain_map->voxel_pool[index_voxel].height + 20.0f + offset_height, camera->y);
-
-            graphical_pipeline->terrain_renderer(&renderer_params);
+            //camera->y = fmaxf(terrain_map.voxel_pool[index_voxel].height + 20.0f + offset_height, camera->y);
         }
 
-        if (graphical_pipeline->billboard_sprite_renderer != nullptr)
-        {
-            DTR_ParamBillboardSpritesRenderer sprite_renderer_params;
-			sprite_renderer_params.graphical_context = graphical_context;
-			sprite_renderer_params.billboard_sprites = &sprite_mechant;
-            sprite_renderer_params.nb_billboard_sprites = 1;
-			graphical_pipeline->billboard_sprite_renderer(&sprite_renderer_params);
-        }
-
-        if (graphical_pipeline->frame_ended != nullptr)
-            graphical_pipeline->frame_ended();
-
-        uint32_t i_last_command;
-        const DTR_Error status = dtr_graphical_context_claim_draw_commands(graphical_context, 1, &i_last_command);
-		DTR_DrawCommand* draw_command_buffer = dtr_graphical_context_get_draw_command_buffer(graphical_context);
-		draw_command_buffer[i_last_command].type = DTR_DCT_END;
+        // Production du flux de draw commands de la frame (pipeline moteur : terrain +
+        // sprites + terminateur END). Le vrai dessin (SFML) se fait plus bas (VTC2SFML).
+        dtr_graphical_context_render_frame(graphical_context, &terrain_map,
+                                           (uint32_t)max_draw_commands_per_ray);
 
 
         const auto time_end_renderer{ std::chrono::high_resolution_clock::now() };
@@ -737,18 +755,13 @@ int main(int argc, char** argv)
                   << " | frame (SFML incl.) : " << std::chrono::duration_cast<std::chrono::microseconds>(complete_frame_time).count() << " us"
                   << " | vertices: " << v.getVertexCount()
                   << " | draw cmds: " << nb_draw_commands;
-#ifdef DTR_MEASURE_HFUSION
-        {
-            std::size_t hf_total = 0, hf_mergeable = 0;
-            const double hf_pct = measure_hfusion_reduction(*graphical_context, hf_total, hf_mergeable);
-            std::cout << " | h-fusion possible: -" << hf_pct << "% (" << hf_mergeable << "/" << hf_total << ")";
-        }
-#endif
         std::cout << std::endl;
 
     }
 
-	dtr_destroy_engine(engine);
+	dtr_destroy_engine(engine);           // détruit le contexte -> libère les instances de sprites
+	dtr_sprite_pack_destroy(sprite_pack); // puis le pack (les assets étaient empruntés)
+	dtrt_free_loaded_map(&terrain_map);   // libère columns + voxel_pool alloués par dtrt_load
 
     return 0;
 }

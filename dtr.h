@@ -11,6 +11,7 @@ extern "C" {
 #include "dtr_camera.h"
 #include "dtr_graphical_pipeline.h"
 #include "dtr_error.h"
+#include "dtr_sprite.h"
 
 typedef struct DTR_Engine DTR_Engine;
 typedef struct DTR_GraphicalContext DTR_GraphicalContext;
@@ -310,6 +311,30 @@ DTR_GraphicalPipeline* dtr_graphical_context_get_graphical_pipeline(DTR_Graphica
 * @note This function copies the content of the pipeline parameter into the graphical context.
 */
 void dtr_graphical_context_set_graphical_pipeline(DTR_GraphicalContext* context, const DTR_GraphicalPipeline* pipeline);
+
+/**
+* @brief Runs the graphical pipeline for one frame: produces the frame's draw-command
+*        stream (terrain + the context's declared sprites) into the context's
+*        draw-command buffer, then terminates it with a DTR_DCT_END command.
+*
+* @param context                    The graphical context instance.
+* @param terrain_map                The terrain to rasterize into draw commands.
+* @param max_draw_commands_per_ray  Per-column span cap (bounds the terrain task scratch).
+*
+* @note Invokes the pipeline stages currently set on the context (frame_started,
+*       terrain_renderer, billboard_sprite_renderer, frame_ended); each stage is
+*       skipped when its function pointer is NULL. The billboard stage draws every
+*       sprite declared to the context via dtr_graphical_context_add_sprite.
+* @note Call dtr_engine_poll_tasks (finish the previous frame),
+*       dtr_graphical_context_clear (reset the buffers), then
+*       dtr_graphical_context_update (advance sprite animations) BEFORE this.
+* @note This only PRODUCES the draw-command stream -- it does not rasterize to any
+*       window. The application consumes the stream afterwards (e.g. converts it to a
+*       vertex array and presents it).
+*/
+void dtr_graphical_context_render_frame(DTR_GraphicalContext* context,
+                                        const DTR_TerrainMapVoxel* terrain_map,
+                                        uint32_t max_draw_commands_per_ray);
 
 /**
 * @brief Sets the render resolution (width/height) of the graphical context.

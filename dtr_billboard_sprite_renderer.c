@@ -63,7 +63,14 @@ void dtr_billboard_sprite_renderer(DTR_ParamBillboardSpritesRenderer* params)
 			const float rvrse_diff_camera_y_angle_and_ray_angle_cos = 1.0f / cosf(x_rel_angle); // correction for fisheye effect
 			const float radial_norm_compensation_factor = 1.0f + (1.0f - camera->fisheye_factor) * (rvrse_diff_camera_y_angle_and_ray_angle_cos - 1.0f);
 			const float comp_distance = dist_xz * radial_norm_compensation_factor;
-			const uint16_t sprite_zbuffer_value = (uint16_t)fminf((float)UINT16_MAX, comp_distance * ((float)UINT16_MAX / camera->render_distance));
+			// Quantize depth EXACTLY like the terrain zbuffer (dtr_terrain_renderer.c):
+			// integer distance * integer (UINT16_MAX / render_distance). Using the float
+			// ratio (16.38 vs the terrain's truncated 16) over-estimated sprite depth
+			// proportionally to distance, so far from the camera a sprite in front of an
+			// obstacle still read as farther and got occluded by it.
+			const uint32_t zbuffer_16_unorm = (uint32_t)((uint16_t)((float)UINT16_MAX / camera->render_distance));
+			const uint32_t sprite_zbuffer_value_u32 = (uint32_t)comp_distance * zbuffer_16_unorm;
+			const uint16_t sprite_zbuffer_value = (uint16_t)(sprite_zbuffer_value_u32 > (uint32_t)UINT16_MAX ? (uint32_t)UINT16_MAX : sprite_zbuffer_value_u32);
 
 			// Angle de vue directionnel : direction sprite -> caméra (monde) = y_angle_to_sprite + PI,
 			// relatif au facing du sprite. BASÉ POSITION (n'inclut pas camera->y_angle) => la frame
