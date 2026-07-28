@@ -19,5 +19,15 @@ _*.txt
 # === user-specific project settings ===
 Voxtrot-VS.vcxproj.user
 
-# === keep the vendored SFML (import libs, pdbs, dlls) despite the patterns above ===
-!SFML/**
+# === vendored SFML: kept locally (the build needs it) but NOT tracked in git ===
+# 3.x is ~105 MB; fetch/extract it into SFML/ per the README instead of committing it.
+SFML/
+
+# === large binary assets / generated maps (reproducible via tools/) ===
+*.dtrt
+*.dtrs
+*.7z
+blender_dtrt_plugin.zip
+blender_dtrt_plugin/bin/
+black.png
+debug.png
