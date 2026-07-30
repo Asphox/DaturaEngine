@@ -12,6 +12,8 @@ extern "C" {
 #include "dtr_graphical_pipeline.h"
 #include "dtr_error.h"
 #include "dtr_sprite.h"
+#include "dtr_event.h"
+#include "dtr_backend.h"
 
 typedef struct DTR_Engine DTR_Engine;
 typedef struct DTR_GraphicalContext DTR_GraphicalContext;

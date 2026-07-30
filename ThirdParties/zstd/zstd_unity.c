@@ -27,6 +27,11 @@
 #include "lib/common/zstd_common.c"
 
 // ---- compress ----
+// Gated out of the runtime engine build (Voxtrot-VS.exe defines
+// DTR_DECOMPRESS_ONLY): the exe only ever *loads* .dtrt/.dtrs, so the zstd
+// compressor (~260 KB of code) is not compiled in. The dtrt.dll and the test
+// project do NOT define the macro and keep the full compress+decompress lib.
+#ifndef DTR_DECOMPRESS_ONLY
 #include "lib/compress/fse_compress.c"
 #include "lib/compress/hist.c"
 #include "lib/compress/huf_compress.c"
@@ -40,6 +45,7 @@
 #include "lib/compress/zstd_ldm.c"
 #include "lib/compress/zstd_opt.c"
 #include "lib/compress/zstdmt_compress.c"
+#endif // DTR_DECOMPRESS_ONLY
 
 // ---- decompress ----
 #include "lib/decompress/huf_decompress.c"

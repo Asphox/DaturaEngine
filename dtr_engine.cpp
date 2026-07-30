@@ -5,10 +5,14 @@ DTR_CEngine::DTR_CEngine()
 	, m_engine_thread_id(std::hash<std::thread::id>()(std::this_thread::get_id()))
 	, m_graphical_context(*this)
 {
-	m_graphical_context.get_graphical_pipeline().frame_ended = nullptr;
+	m_graphical_context.get_graphical_pipeline().frame_started = nullptr;
 	m_graphical_context.get_graphical_pipeline().terrain_renderer = dtr_terrain_renderer;
 	m_graphical_context.get_graphical_pipeline().billboard_sprite_renderer = dtr_billboard_sprite_renderer;
 	m_graphical_context.get_graphical_pipeline().frame_ended = nullptr;
+	// m_backend is left zero-initialized here (see dtr_engine.hpp). The default
+	// sokol backend is selected lazily in dtr_run (dtr_backend.cpp) so the core
+	// engine keeps no hard link dependency on the sokol/D3D11 backend TU -- this
+	// lets the headless test project link dtr_engine.cpp without sokol.
 	__init_base_options();
 }
 

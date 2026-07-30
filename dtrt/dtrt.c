@@ -140,6 +140,14 @@ dtrt_result dtrt_push_voxel_column(dtrt_terrain* t,
 }
 
 // ---------------------------------------------------------------------------
+// Save (serialize + zstd-compress). Gated out of the runtime engine build:
+// Voxtrot-VS.exe defines DTR_DECOMPRESS_ONLY and only ever *loads* .dtrt, so the
+// entire write path (dedup / mip / chunk machinery + dtrt_save + the zstd
+// compressor it pulls in) is not compiled. The dtrt.dll keeps it.
+// ---------------------------------------------------------------------------
+#ifndef DTR_DECOMPRESS_ONLY
+
+// ---------------------------------------------------------------------------
 // Growable byte buffer
 // ---------------------------------------------------------------------------
 
@@ -1318,6 +1326,8 @@ dtrt_result dtrt_save(const dtrt_terrain* t, const char* path)
     fclose(f);
     return result;
 }
+
+#endif // DTR_DECOMPRESS_ONLY
 
 // ---------------------------------------------------------------------------
 // Load

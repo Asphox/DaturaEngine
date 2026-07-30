@@ -1,9 +1,9 @@
 #pragma once
 
-#include <SFML/Graphics.hpp>
 #include "dtr_math.h"
 #include <float.h>
 #include <vector>
+#include <algorithm>   // std::clamp (auparavant tire transitivement de SFML/Graphics.hpp)
 #include "voxtrot.h"
 #include "dtr.h"
 

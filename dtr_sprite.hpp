@@ -54,6 +54,6 @@ struct DTR_CSprite
 // per-frame billboard list from the context's declared sprites and drive the
 // pipeline's billboard stage.
 struct DTR_GraphicalContext;
-void dtr__render_context_sprites(DTR_GraphicalContext* context);
+void dtr_render_context_sprites(DTR_GraphicalContext* context);
 
 #endif // DTR_SPRITE_HPP

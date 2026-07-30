@@ -205,7 +205,7 @@ void dtr_graphical_context_render_frame(DTR_GraphicalContext* context,
 
 	// Billboard stage: draw every sprite declared to the context (built-in .dtrs
 	// sampler), through the pipeline's billboard renderer.
-	dtr__render_context_sprites(context);
+	dtr_render_context_sprites(context);
 
 	if (pipeline.frame_ended != nullptr)
 		pipeline.frame_ended();

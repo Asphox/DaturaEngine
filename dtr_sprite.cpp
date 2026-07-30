@@ -86,7 +86,7 @@ static inline void emit_span(DTR_GraphicalContext* gc, DTR_DrawCommand* dc,
 // projection (screen rect, zbuffer value, view angle) is already done by
 // dtr_billboard_sprite_renderer; here we pick the directional frame from the
 // instance's animation state, sample the .dtrs grid, and clip against the terrain.
-static void dtr__sprite_sampler(DTR_ParamBillboardSpriteCustomRenderer* params)
+static void dtr_sprite_sampler(DTR_ParamBillboardSpriteCustomRenderer* params)
 {
     DTR_GraphicalContext* gc = params->graphical_context;
     const DTR_CSprite* sp = (const DTR_CSprite*)params->billboard_sprite->data;
@@ -234,7 +234,7 @@ static void dtr__sprite_sampler(DTR_ParamBillboardSpriteCustomRenderer* params)
 
 // Build the per-frame billboard list from the context's declared sprites and run
 // the pipeline's billboard stage over it. Called by render_frame (dtr.cpp).
-void dtr__render_context_sprites(DTR_GraphicalContext* context)
+void dtr_render_context_sprites(DTR_GraphicalContext* context)
 {
     DTR_CGraphicalContext* ctx = reinterpret_cast<DTR_CGraphicalContext*>(context);
     std::vector<DTR_CSprite*>& sprites = ctx->sprites();
@@ -254,7 +254,7 @@ void dtr__render_context_sprites(DTR_GraphicalContext* context)
         DTR_BillboardSprite b;
         b.x = s->x; b.y = s->y; b.z = s->z;
         b.width = s->width; b.height = s->height;
-        b.custom_renderer = &dtr__sprite_sampler;
+        b.custom_renderer = &dtr_sprite_sampler;
         b.data = s;
         b.facing_angle = s->facing;
         billboards.push_back(b);

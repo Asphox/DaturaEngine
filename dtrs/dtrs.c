@@ -42,6 +42,12 @@
 
 typedef char dtrs_static_assert_texel_size[(sizeof(DTR_ColorRGBA8888) == 4) ? 1 : -1];
 
+// The write path (builder + dtrs_save + the zstd compressor it pulls in) is
+// gated out of the runtime engine build: Voxtrot-VS.exe defines
+// DTR_DECOMPRESS_ONLY and only ever *loads* .dtrs sprite packs. The dtrs
+// tooling / DLL and the test project keep the full read+write API.
+#ifndef DTR_DECOMPRESS_ONLY
+
 // ---------------------------------------------------------------------------
 // Growable byte buffer (identical shape to dtrt's dtrt_buf).
 // ---------------------------------------------------------------------------
@@ -86,6 +92,8 @@ static void buf_u16(dtrs_buf* b, uint16_t v){ uint8_t t[2] = { (uint8_t)v, (uint
 static void buf_u32(dtrs_buf* b, uint32_t v){ uint8_t t[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) }; buf_append(b, t, 4); }
 static void buf_f32(dtrs_buf* b, float v)   { uint32_t u; memcpy(&u, &v, 4); buf_u32(b, u); }
 
+#endif // DTR_DECOMPRESS_ONLY (write-side byte buffer)
+
 static uint32_t rd_u32(const uint8_t* p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 static uint16_t rd_u16(const uint8_t* p) { return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
 static float    rd_f32(const uint8_t* p) { uint32_t u = rd_u32(p); float v; memcpy(&v, &u, 4); return v; }
@@ -93,6 +101,7 @@ static float    rd_f32(const uint8_t* p) { uint32_t u = rd_u32(p); float v; memc
 // ---------------------------------------------------------------------------
 // Builder
 // ---------------------------------------------------------------------------
+#ifndef DTR_DECOMPRESS_ONLY
 
 typedef struct
 {
@@ -533,6 +542,8 @@ done:
     fclose(f);
     return result;
 }
+
+#endif // DTR_DECOMPRESS_ONLY (builder + dtrs_save)
 
 // ---------------------------------------------------------------------------
 // Load
